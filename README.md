@@ -2,7 +2,16 @@
 
 A CLI for browsing and filtering WordPress logs (`debug.log` and `wc-logs/*.log`), locally or inside a Docker container. Written in [Blood](https://github.com/anomalyco/blood).
 
-Groups multi-line PHP stack traces, deduplicates repeated entries, collapses WordPress core frames, strips inline `CONTEXT: {...}` JSON, and caps output size for terminal or agent use.
+![wplog terminal output](docs/screenshot.png)
+
+## Features
+
+- Parses WordPress `debug.log` and `wc-logs/*.log` files, merging multiple logs chronologically
+- Groups multi-line PHP stack traces into single entries and collapses `wp-includes/` core frames (`--app-only`)
+- Deduplicates repeated entries by normalising request IDs (`--dedup`) and strips verbose inline `CONTEXT: {...}` blobs (`--compact`)
+- Filters by log source (`-s`), severity (`-l`), substring (`-g`), time window (`--since`), and surrounding context (`-C`), or follows live (`-f`)
+- Reads directly from a Docker container (`--docker`) with zero-config defaults via `.wplog.json` or `~/.config/wplog/config.json`
+- Outputs bounded JSON (`--json --max-bytes`) with clean `stdout`/`stderr` separation and ships a bundled `SKILL.md` for coding agents
 
 ## Install
 
