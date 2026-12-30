@@ -12,7 +12,7 @@ Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPre
 1. List available logs and error counts:
    ```bash
    wplog list --json
-   wplog list --docker <container> -n 10 --json
+   wplog list /path/to/site -n 10 --json
    ```
 2. Pull recent errors in one bounded JSON call:
    ```bash
@@ -32,7 +32,8 @@ Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPre
 
 | Flag | Purpose |
 |---|---|
-| `--docker <name>` | Read from a Docker container (falls back to `WPLOG_DOCKER`, `.wplog.json`, or `~/.config/wplog/config.json`) |
+| `[FILE...]` | Local log file(s); omitted reads piped stdin, `WPLOG_PATH`, configured `path`, or auto-discovers `./wp-content/` |
+| `--docker <name>` | Optional: read from a Docker container (falls back to `WPLOG_DOCKER` or `docker` in config) |
 | `-s, --source <name>` | Filter log files by name before reading (`debug`, `fatal-errors`) |
 | `-l, --level <lvl>` | Minimum severity: `debug`, `info`, `notice`, `warning`, `error`, `critical` |
 | `-g, --grep <text>` | Case-insensitive match across message and stack trace |

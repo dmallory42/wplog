@@ -4,6 +4,8 @@ namespace wplog
 @derive(std.Json)
 pub struct WplogConfig {
     @std.Json(omit_empty)
+    pub path: str = ""
+    @std.Json(omit_empty)
     pub docker: str = ""
 }
 
@@ -19,6 +21,8 @@ pub struct SkillInstallReport {
 pub struct InitReport {
     @std.Json(omit_empty)
     pub config_path: str
+    @std.Json(omit_empty)
+    pub path: str
     @std.Json(omit_empty)
     pub docker: str
     @std.Json(omit_empty)
@@ -115,6 +119,26 @@ pub fn write_config_file(path: str, cfg: WplogConfig) needs { std.sys.Fs } fails
     std.sys.Fs.write(path, std.bytes.of_str(pretty))?
 }
 
+/// Resolve default local WordPress path following standard CLI precedence:
+/// 1. `WPLOG_PATH` env var
+/// 2. Project-local `.wplog.json` (`path`)
+/// 3. Global XDG config (`$XDG_CONFIG_HOME/wplog/config.json` or `~/.config/wplog/config.json`)
+pub fn resolve_default_path() -> str needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
+    if std.sys.Env.var("WPLOG_PATH") is .Some(env_p) && !env_p.is_empty() {
+        return env_p
+    }
+    let start = std.sys.Env.var("PWD") ?? ""
+    if find_project_config(start)? is .Some(proj) && !proj.path.is_empty() {
+        return proj.path
+    }
+    if global_config_path() is .Some(gpath) {
+        if read_config_file(gpath)? is .Some(gcfg) && !gcfg.path.is_empty() {
+            return gcfg.path
+        }
+    }
+    ""
+}
+
 /// Resolve effective Docker target following standard CLI precedence:
 /// 1. CLI `--docker` flag / `WPLOG_DOCKER` env var (already bound into `flag_or_env`)
 /// 2. Project-local `.wplog.json` (walking upward from `$PWD` or `.`)
@@ -188,7 +212,7 @@ Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPre
 1. List available logs and error counts:
    ```bash
    wplog list --json
-   wplog list --docker <container> -n 10 --json
+   wplog list /path/to/site -n 10 --json
    ```
 2. Pull recent errors in one bounded JSON call:
    ```bash
@@ -208,7 +232,8 @@ Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPre
 
 | Flag | Purpose |
 |---|---|
-| `--docker <name>` | Read from a Docker container (falls back to `WPLOG_DOCKER`, `.wplog.json`, or `~/.config/wplog/config.json`) |
+| `[FILE...]` | Local log file(s); omitted reads piped stdin, `WPLOG_PATH`, configured `path`, or auto-discovers `./wp-content/` |
+| `--docker <name>` | Optional: read from a Docker container (falls back to `WPLOG_DOCKER` or `docker` in config) |
 | `-s, --source <name>` | Filter log files by name before reading (`debug`, `fatal-errors`) |
 | `-l, --level <lvl>` | Minimum severity: `debug`, `info`, `notice`, `warning`, `error`, `critical` |
 | `-g, --grep <text>` | Case-insensitive match across message and stack trace |

@@ -5,10 +5,10 @@ namespace wplog
 @cli.Command(
     name: "wplog",
     version: "0.5.0",
-    after_help: "Examples:\n  wplog init\n  wplog list --docker <container>\n  wplog logs -s debug -l error --dedup --compact --app-only\n  wplog logs -s debug -l warning -f\n  wplog skill install\n  wplog guide",
+    after_help: "Examples:\n  wplog list\n  wplog logs -l error --dedup --compact --app-only\n  wplog logs -s debug -l warning -f\n  wplog logs --docker <container> -l error\n  wplog init",
 )
 pub enum Cli {
-    /// Set a default Docker container and install the agent skill.
+    /// Set a default WordPress path or Docker container and install the agent skill.
     Init(InitArgs)
     /// List WordPress log files with sizes, entry counts, and error counts.
     List(ListArgs)
@@ -25,6 +25,8 @@ pub enum Cli {
 /// Arguments for `wplog init`.
 @derive(cli.Command)
 pub struct InitArgs {
+    @cli.Command(help: "Default local WordPress directory or log file to save in config", default: "")
+    pub path: str,
     @cli.Command(help: "Default Docker container to save in config", default: "")
     pub docker: str,
     @cli.Command(help: "Write project-local .wplog.json and .agents/skills/wplog/SKILL.md instead of global")
@@ -191,7 +193,7 @@ priv fn resolve_log_paths(
     docker: str,
     files: Vec<str>,
     source_query: str,
-) -> ResolvedPaths needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero } {
+) -> ResolvedPaths needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero } {
     let target_hint = if !docker.is_empty() { "--docker $docker" } else { "" }
     if !source_query.trim().is_empty() {
         if target_hint.is_empty() {
@@ -212,7 +214,19 @@ priv fn resolve_log_paths(
     }
 
     if !files.is_empty() {
-        let paths = filter_paths_by_source(files, source_query)
+        let expanded: Vec<str> = []
+        for f in files {
+            if f.ends_with(".log") {
+                expanded.push(f.clone())
+            } else {
+                for found in move discover_local(f) {
+                    if !expanded.contains(found) {
+                        expanded.push(move found)
+                    }
+                }
+            }
+        }
+        let paths = filter_paths_by_source(expanded, source_query)
         return ResolvedPaths { docker: "", paths: paths, from_stdin: false, target_hint: target_hint }
     }
 
@@ -220,13 +234,15 @@ priv fn resolve_log_paths(
         return ResolvedPaths { docker: "", paths: [], from_stdin: true, target_hint: target_hint }
     }
 
-    let local = filter_paths_by_source(discover_local("."), source_query)
+    let root = resolve_default_path()?
+    let scan_root = if root.is_empty() { "." } else { root }
+    let local = filter_paths_by_source(discover_local(scan_root), source_query)
     if local.is_empty() {
         fail BadArg {
             code: "no_sources",
             flag: "",
             value: "",
-            hint: "pass a log path, pipe stdin, or set --docker / WPLOG_DOCKER / ~/.config/wplog/config.json",
+            hint: "pass a log path or WordPress directory, pipe stdin, or run `wplog init`",
         }
     }
     ResolvedPaths { docker: "", paths: local, from_stdin: false, target_hint: target_hint }
@@ -250,7 +266,7 @@ priv fn load_logs(
     docker: str,
     files: Vec<str>,
     source_query: str,
-) -> LoadedLogs needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+) -> LoadedLogs needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     let resolved = resolve_log_paths(docker, files, source_query)?
     let entries: Vec<LogEntry> = []
     let sources: Vec<str> = []
@@ -329,7 +345,14 @@ priv fn run_list(args: ListArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
             logs.push(summarize_log(p, source_label, content))
         }
     } else {
-        let roots: Vec<str> = if args.paths.is_empty() { ["."] } else { args.paths.clone() }
+        let default_root = resolve_default_path()?
+        let roots: Vec<str> = if !args.paths.is_empty() {
+            args.paths.clone()
+        } else if !default_root.is_empty() {
+            [default_root]
+        } else {
+            ["."]
+        }
         source_label = std.text.join(roots, ", ")
         let raw_paths: Vec<str> = []
         for root in roots {
@@ -625,12 +648,20 @@ priv fn run_init(args: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     let dim = if use_color { "\x1b[90m" } else { "" }
     let reset = if use_color { "\x1b[0m" } else { "" }
 
+    let local_path = args.path.trim()
     let docker = args.docker.trim()
-    if docker.is_empty() && interactive {
-        let existing = resolve_docker_target("")?
-        let hint = if existing.is_empty() { "" } else { " [$existing]" }
-        let ans = prompt_line("Default Docker container$hint (leave blank to skip): ")?
-        docker = if ans.is_empty() { existing } else { ans }
+    if local_path.is_empty() && docker.is_empty() && interactive {
+        let existing_path = resolve_default_path()?
+        let path_hint = if existing_path.is_empty() { "" } else { " [$existing_path]" }
+        let path_ans = prompt_line("Default WordPress directory$path_hint (leave blank to auto-detect cwd or use Docker): ")?
+        local_path = if path_ans.is_empty() { existing_path } else { path_ans }
+
+        if local_path.is_empty() {
+            let existing_docker = resolve_docker_target("")?
+            let docker_hint = if existing_docker.is_empty() { "" } else { " [$existing_docker]" }
+            let ans = prompt_line("Default Docker container$docker_hint (leave blank to skip): ")?
+            docker = if ans.is_empty() { existing_docker } else { ans }
+        }
     }
 
     let skill_target = target_skill_path(args.local)?
@@ -645,9 +676,9 @@ priv fn run_init(args: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     }
 
     let config_written = ""
-    if !docker.is_empty() {
+    if !local_path.is_empty() || !docker.is_empty() {
         let cfg_path = target_config_path(args.local)?
-        write_config_file(cfg_path, WplogConfig { docker: docker.clone() })?
+        write_config_file(cfg_path, WplogConfig { path: local_path.clone(), docker: docker.clone() })?
         config_written = cfg_path
     }
 
@@ -660,6 +691,7 @@ priv fn run_init(args: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     if args.json {
         let out = std.json.encode(InitReport {
             config_path: config_written,
+            path: local_path,
             docker: docker,
             skill_path: skill_written,
         })
@@ -669,13 +701,20 @@ priv fn run_init(args: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     }
 
     if !config_written.is_empty() {
-        std.sys.Stdio.write_out("${green}✓$reset Saved config: $config_written (docker=$docker)\n")?
+        let detail = if !local_path.is_empty() && !docker.is_empty() {
+            "path=$local_path, docker=$docker"
+        } else if !local_path.is_empty() {
+            "path=$local_path"
+        } else {
+            "docker=$docker"
+        }
+        std.sys.Stdio.write_out("${green}✓$reset Saved config: $config_written ($detail)\n")?
     }
     if !skill_written.is_empty() {
         std.sys.Stdio.write_out("${green}✓$reset Installed agent skill: $skill_written\n")?
     }
     if config_written.is_empty() && skill_written.is_empty() {
-        std.sys.Stdio.write_err_bytes("${dim}Nothing changed. Pass --docker <name> or run interactively to configure.$reset\n")?
+        std.sys.Stdio.write_err_bytes("${dim}Nothing changed. Pass --path <dir>, --docker <name>, or run interactively.$reset\n")?
     } else {
         std.sys.Stdio.write_err_bytes("\n${dim}Next: wplog list$reset\n")?
     }

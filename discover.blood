@@ -247,15 +247,16 @@ COMMANDS
   wplog guide
 
 EXAMPLES
-  List Docker logs:                wplog list --docker <container> --json
+  List local logs:                 wplog list --json
   Filter to one log source:        wplog logs -s fatal-errors -l error --compact --json
   Follow new entries:              wplog logs -s debug -l warning -f
   Last 5m errors as bounded JSON:  wplog logs --since 5m -l error --dedup --compact --app-only --max-bytes 12000 --json
+  Read from a Docker container:    wplog logs --docker <container> -l error --json
   Severity counts as JSON:         wplog stats --json
 
 CONFIG PRECEDENCE (highest to lowest)
-  1. --docker   2. WPLOG_DOCKER   3. .wplog.json   4. ~/.config/wplog/config.json
-  Config format: {"docker":"wordpress"}
+  1. CLI args / --docker   2. WPLOG_PATH / WPLOG_DOCKER   3. .wplog.json   4. ~/.config/wplog/config.json   5. cwd auto-discovery
+  Config format: {"path":"/path/to/site"} or {"docker":"wordpress"}
   NO_COLOR disables colour (also disabled off-TTY).
 
 STREAMS AND JSON

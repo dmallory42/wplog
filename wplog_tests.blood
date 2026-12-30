@@ -280,3 +280,22 @@ test "wplog skill install and wplog init write SKILL.md and config.json cleanly"
         assert std.sys.Fs.exists("/work/my-site/.agents/skills/wplog/SKILL.md")?
     }
 }
+
+test "local path config works via wplog init --path and WPLOG_PATH" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("PWD", "/work/other")
+        std.sys.Fs.make_dir_all("/sites/blog/wp-content")?
+        std.sys.Fs.write("/sites/blog/wp-content/debug.log", std.bytes.of_str("[30-Dec-2026 09:32:41 UTC] PHP Warning: Test\n"))?
+
+        let init_cmd = cli.parse<Cli>(["init", "--path", "/sites/blog", "--no-skill", "--yes", "--json"])?
+        run(init_cmd)?
+        let report = std.json.decode<InitReport>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert report.path == "/sites/blog"
+        assert resolve_default_path()? == "/sites/blog"
+
+        // WPLOG_PATH overrides saved config.
+        std.sys.Env.Test.set("WPLOG_PATH", "/sites/override")
+        assert resolve_default_path()? == "/sites/override"
+    }
+}
