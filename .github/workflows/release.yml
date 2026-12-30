@@ -67,5 +67,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/wplog-*.tar.gz dist/SHA256SUMS.txt \
+            -R "${GITHUB_REPOSITORY}" \
             --generate-notes \
             --title "wplog ${GITHUB_REF_NAME}"
