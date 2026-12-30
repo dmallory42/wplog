@@ -1,6 +1,6 @@
 namespace wplog
 
-/// WordPress log browser for humans and AI agents.
+/// Browse and filter WordPress logs locally or in Docker.
 @derive(cli.Command)
 @cli.Command(
     name: "wplog",
@@ -8,17 +8,17 @@ namespace wplog
     after_help: "Examples:\n  wplog init\n  wplog list --docker <container>\n  wplog logs -s debug -l error --dedup --compact --app-only\n  wplog logs -s debug -l warning -f\n  wplog skill install\n  wplog guide",
 )
 pub enum Cli {
-    /// Interactive or flag-driven setup: configure default container and install agent skill.
+    /// Set a default Docker container and install the agent skill.
     Init(InitArgs)
-    /// Discover WordPress log files with sizes, entry counts, and error counts.
+    /// List WordPress log files with sizes, entry counts, and error counts.
     List(ListArgs)
     /// Browse, filter, and follow log entries.
     Logs(LogsArgs)
-    /// Show severity breakdown with visual bars or JSON summary.
+    /// Show entry counts by severity level.
     Stats(StatsArgs)
-    /// Manage the bundled Agent Skill (SKILL.md).
+    /// Manage the bundled SKILL.md file.
     Skill(SkillCmd)
-    /// Print a concise machine-readable cheat sheet for AI agents.
+    /// Print a short CLI reference.
     Guide(GuideArgs)
 }
 
@@ -106,11 +106,11 @@ pub struct LogsArgs {
     pub limit: u64,
     @cli.Command(section: "Noise Control", help: "Collapse repeated entries (normalizing request IDs) with count and timestamps")
     pub dedup: bool,
-    @cli.Command(section: "Noise Control", help: "Strip inline CONTEXT: {...} JSON blobs for dense scanning")
+    @cli.Command(section: "Noise Control", help: "Strip inline CONTEXT: {...} JSON")
     pub compact: bool,
-    @cli.Command(section: "Noise Control", help: "Collapse WordPress core stack frames, keeping plugin/theme frames")
+    @cli.Command(section: "Noise Control", help: "Collapse WordPress core stack frames")
     pub app_only: bool,
-    @cli.Command(section: "Noise Control", help: "Hard output byte cap; drops oldest entries cleanly without breaking JSON", default: "0")
+    @cli.Command(section: "Noise Control", help: "Cap output size in bytes, dropping oldest entries first", default: "0")
     pub max_bytes: u64,
     @cli.Command(section: "Output", short: "f", help: "Follow active log(s) and stream new entries live (defaults to last 20 backfill)")
     pub follow: bool,

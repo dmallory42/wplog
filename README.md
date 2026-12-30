@@ -1,70 +1,72 @@
 # wplog
 
-A fast, zero-dependency WordPress log browser built in [Blood](https://github.com/anomalyco/blood) for both humans and AI coding agents.
+A CLI for browsing and filtering WordPress logs (`debug.log` and `wc-logs/*.log`), locally or inside a Docker container. Written in [Blood](https://github.com/anomalyco/blood).
 
-Parses WordPress `debug.log` and `wc-logs/*.log` files (local or inside Docker), groups multi-line PHP stack traces, deduplicates repeated entries (normalizing request correlation IDs), trims WordPress core frames, strips verbose `CONTEXT: {...}` blobs, and enforces strict byte budgets without ever breaking JSON.
+It groups multi-line PHP stack traces, deduplicates repeated entries, collapses WordPress core frames, strips inline `CONTEXT: {...}` JSON when you want a compact view, and caps output size cleanly for both terminal use and coding agents.
 
 ## Install
 
-### Prebuilt binary (recommended)
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dmallory42/wplog/main/install.sh | sh
 ```
-Downloads the platform binary (`macos-arm64`, `linux-x86_64`, or `linux-arm64`), verifies its SHA-256 checksum against `SHA256SUMS.txt`, smoke-runs `wplog --version`, and installs to `~/.local/bin/wplog` (override with `--dir`).
 
-### Package a local release tarball
-```sh
-sh scripts/package-release.sh dist
-```
+This downloads the binary for your platform (`macos-arm64`, `linux-x86_64`, or `linux-arm64`), checks its SHA-256 against `SHA256SUMS.txt`, and installs it to `~/.local/bin/wplog` (pass `--dir` to change the path).
 
-### First-time setup (config + agent skill)
+## Setup
+
 ```sh
 wplog init
 ```
+
 Or non-interactively:
+
 ```sh
 wplog init --docker wordpress --yes
 ```
-This saves your default container to `~/.config/wplog/config.json` and installs the bundled Agent Skill to `~/.agents/skills/wplog/SKILL.md` so AI coding agents (Pi, Antigravity, Claude Code, Codex, Cursor, Gemini CLI) discover `wplog` automatically with zero `AGENTS.md` edits.
 
-To install just the skill (globally or project-locally):
+This writes your default container to `~/.config/wplog/config.json` and installs the skill file to `~/.agents/skills/wplog/SKILL.md` so coding agents pick up `wplog` automatically.
+
+To install only the skill:
+
 ```sh
 wplog skill install          # ~/.agents/skills/wplog/SKILL.md
 wplog skill install --local  # ./.agents/skills/wplog/SKILL.md
 ```
-If published on GitHub, users can also install the skill via `npx skills add dmallory42/wplog`.
+
+You can also install the skill with `npx skills add dmallory42/wplog`.
 
 ## Usage
 
 ```sh
-# Discover newest logs with sizes, entry counts, and error counts
+# List logs with sizes, entry counts, and error counts
 wplog list
 wplog list -s fatal-errors -n 5
 
-# Browse recent errors (deduped, compact, WP core frames collapsed)
+# Show recent errors (deduplicated, compact, core stack frames collapsed)
 wplog logs -l error --dedup --compact --app-only
 
-# Filter to one log source and live-follow new entries
+# Filter to one log source and follow new entries
 wplog logs -s debug -l warning -f
 
-# Severity breakdown with visual bars (or --json)
+# Severity counts
 wplog stats
 
-# Agent-optimized bounded JSON envelope
+# Bounded JSON output
 wplog logs --since 10m -l error --dedup --compact --app-only --max-bytes 12000 --json
 
-# Machine-readable cheat sheet
+# Quick reference
 wplog guide
 ```
 
-## Configuration precedence
+## Configuration
 
-Highest to lowest:
-1. `--docker <name>` CLI flag
-2. `WPLOG_DOCKER` environment variable
-3. `.wplog.json` in the current directory or any parent directory
+`wplog` resolves the target container in this order:
+
+1. `--docker <name>`
+2. `WPLOG_DOCKER`
+3. `.wplog.json` in the current or a parent directory
 4. `$XDG_CONFIG_HOME/wplog/config.json` (defaults to `~/.config/wplog/config.json`)
-5. Local auto-discovery (`./debug.log`, `./wp-content/debug.log`, `wc-logs/*.log`)
+5. Local files (`./debug.log`, `./wp-content/debug.log`, `wc-logs/*.log`)
 
 ## Development
 
@@ -73,8 +75,9 @@ blood check
 blood test
 blood lint --dead
 blood build -o wplog
+sh scripts/package-release.sh dist
 ```
 
 ## License
 
-Licensed under the [GNU General Public License v2.0 or later](LICENSE) (`GPL-2.0-or-later`), the same license as WordPress.
+[GNU General Public License v2.0 or later](LICENSE) (`GPL-2.0-or-later`).

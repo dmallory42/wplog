@@ -176,59 +176,57 @@ pub fn skill_markdown() -> str {
     """
 ---
 name: wplog
-description: Browse, filter, deduplicate, and inspect WordPress `debug.log` and `wc-logs/*.log` files (local or inside Docker) with token-bounded JSON output. Use whenever debugging WordPress errors, PHP stack traces, plugin/webhook logs, or checking what happened in a local WordPress container.
+description: Browse, filter, and deduplicate WordPress debug.log and wc-logs/*.log files locally or in Docker, with bounded JSON output. Use when debugging WordPress errors, PHP stack traces, or plugin logs.
 ---
 
 # wplog
 
-Use `wplog` instead of raw `tail`/`grep`/`docker exec cat` when inspecting WordPress logs. It groups multi-line PHP stack traces, deduplicates repeated entries (normalizing request IDs), trims WordPress core frames, strips verbose `CONTEXT: {...}` blobs, and caps output cleanly without breaking JSON.
+Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPress logs. It groups multi-line PHP stack traces, deduplicates repeated entries, collapses WordPress core frames, strips `CONTEXT: {...}` blobs with `--compact`, and respects `--max-bytes` with valid JSON.
 
-## Preferred agent workflow
+## Workflow
 
-1. **Discover logs first** (fast, bounded, shows entry & error counts):
+1. List available logs and error counts:
    ```bash
    wplog list --json
-   # or with an explicit container:
    wplog list --docker <container> -n 10 --json
    ```
-2. **Fetch recent errors in one bounded JSON call:**
+2. Pull recent errors in one bounded JSON call:
    ```bash
    wplog logs --since 10m -l error --dedup --compact --app-only --max-bytes 12000 --json
    ```
-3. **Narrow to one log source or search term with surrounding context:**
+3. Narrow to one source or search term with surrounding entries:
    ```bash
    wplog logs -s debug -l warning --app-only -n 15 --json
    wplog logs -s fatal-errors -g "Uncaught" -C 2 --json
    ```
-4. **Inspect full `CONTEXT` / JSON payload for a specific entry:**
-   Drop `--compact` and filter by a unique substring or request ID:
+4. Inspect the full `CONTEXT` payload for one entry by dropping `--compact`:
    ```bash
    wplog logs -s my-plugin -g "<request-id>" --pretty-json
    ```
 
-## Key flags (`wplog logs`)
+## Flags (`wplog logs`)
 
 | Flag | Purpose |
 |---|---|
-| `--docker <name>` | Target a Docker container (falls back to `WPLOG_DOCKER`, `.wplog.json`, or `~/.config/wplog/config.json`) |
-| `-s, --source <name>` | Filter log files by short name/filename *before* reading (`debug`, `fatal-errors`, etc.) |
+| `--docker <name>` | Read from a Docker container (falls back to `WPLOG_DOCKER`, `.wplog.json`, or `~/.config/wplog/config.json`) |
+| `-s, --source <name>` | Filter log files by name before reading (`debug`, `fatal-errors`) |
 | `-l, --level <lvl>` | Minimum severity: `debug`, `info`, `notice`, `warning`, `error`, `critical` |
-| `-g, --grep <text>` | Case-insensitive substring match across message and stack trace |
+| `-g, --grep <text>` | Case-insensitive match across message and stack trace |
 | `--since <win>` | Relative window (`30s`, `5m`, `2h`, `1d`) or RFC3339 timestamp |
 | `-C, --context <n>` | Include `n` entries before and after each match |
 | `-n, --limit <n>` | Keep only the last `n` matching entries |
-| `--dedup` | Collapse repeated `(level, normalized_message)` entries with `count`, `first_seen`, `last_seen` |
-| `--compact` | Strip inline `CONTEXT: {...}` JSON blobs for dense scanning |
-| `--app-only` | Collapse `wp-includes/` / `wp-admin/` stack frames, keeping plugin/theme frames |
-| `--max-bytes <n>` | Hard output byte cap; drops oldest entries first and never produces broken JSON |
-| `--json` | Structured envelope: `{"summary":{"sources":[...],"total":N,"matched":N,"returned":N,"truncated":bool,"next":"...","by_level":[...]},"entries":[...]}` |
-| `-f, --follow` | Live-stream new entries (NDJSON when combined with `--json`) |
+| `--dedup` | Collapse repeated entries with `count`, `first_seen`, and `last_seen` |
+| `--compact` | Strip inline `CONTEXT: {...}` JSON |
+| `--app-only` | Collapse `wp-includes/` and `wp-admin/` stack frames |
+| `--max-bytes <n>` | Cap output size by dropping the oldest entries first |
+| `--json` | Emit `{"summary":{...},"entries":[...]}` |
+| `-f, --follow` | Stream new entries (NDJSON when combined with `--json`) |
 
-## Contracts
+## Exit codes and streams
 
-* **Exit codes:** `0` = success, `1` = I/O, UTF-8, or Docker error, `2` = invalid flag/config or no log sources found.
-* **JSON errors (`--json`):** Emits `{"error":{"code":"...","flag":"...","message":"...","hint":"..."}}` to `stdout`.
-* **Streams:** `stdout` is pure data; `stderr` carries human context and `Next:` hints.
-* Run `wplog guide` for a quick inline reference.
+- Exit codes: `0` ok, `1` I/O, UTF-8, or Docker error, `2` invalid flag/config or no log sources found.
+- With `--json`, errors go to `stdout` as `{"error":{"code":"...","flag":"...","message":"...","hint":"..."}}`.
+- `stdout` contains only data; `stderr` carries headers and next-step hints.
+- Run `wplog guide` for a short inline reference.
 """
 }

@@ -233,35 +233,37 @@ pub fn format_discovery(
     RenderedOutput { header_err: header_err, stdout: out, footer_err: footer_err }
 }
 
-/// Dense, machine-readable cheat sheet printed by `wplog guide`.
+/// Concise reference printed by `wplog guide`.
 pub fn agent_help_text() -> str {
     """
-wplog — WordPress log browser for AI agents
+wplog: WordPress log browser
 
 COMMANDS
+  wplog init   [--docker NAME] [--local] [--yes] [--json]
   wplog list   [PATH...] [--docker NAME] [-s SRC] [-n N] [--json]
   wplog logs   [FILE...] [--docker NAME] [-s SRC] [-l LEVEL] [-g TEXT] [--since WIN] [-C N] [-n N] [-f] [--dedup] [--compact] [--app-only] [--max-bytes N] [--json]
   wplog stats  [FILE...] [--docker NAME] [-s SRC] [--since WIN] [-l LEVEL] [-g TEXT] [--json]
+  wplog skill  install|path|print
   wplog guide
 
-RECIPES
-  Discover newest Docker logs:     wplog list --docker <container> --json
+EXAMPLES
+  List Docker logs:                wplog list --docker <container> --json
   Filter to one log source:        wplog logs -s fatal-errors -l error --compact --json
-  Live-follow new entries:         wplog logs -s debug -l warning -f
-  Last 5m errors, compact JSON:    wplog logs --since 5m -l error --dedup --compact --app-only --max-bytes 12000 --json
-  Severity summary as JSON:        wplog stats --json
+  Follow new entries:              wplog logs -s debug -l warning -f
+  Last 5m errors as bounded JSON:  wplog logs --since 5m -l error --dedup --compact --app-only --max-bytes 12000 --json
+  Severity counts as JSON:         wplog stats --json
 
-CONFIG PRECEDENCE (highest -> lowest)
-  1. --docker flag   2. WPLOG_DOCKER env   3. .wplog.json (project)   4. ~/.config/wplog/config.json (XDG)
-  Example config: {"docker":"my_wp_container"}
-  NO_COLOR disables ANSI colors (also auto-disabled off-TTY)
+CONFIG PRECEDENCE (highest to lowest)
+  1. --docker   2. WPLOG_DOCKER   3. .wplog.json   4. ~/.config/wplog/config.json
+  Config format: {"docker":"wordpress"}
+  NO_COLOR disables colour (also disabled off-TTY).
 
-STREAMS & JSON CONTRACTS
-  stdout: pure data only (entries, table, or JSON)   stderr: source context, hints, and human errors
+STREAMS AND JSON
+  stdout: data only (entries, table, or JSON)   stderr: context, hints, and errors
   Success (--json): {"summary":{"sources":[...],"total":N,"matched":N,"returned":N,"deduplicated":bool,"truncated":bool,"next":"...","by_level":[...]},"entries":[...]}
   Error   (--json): {"error":{"code":"...","flag":"...","message":"...","hint":"..."}}
 
 EXIT CODES
-  0 = success   1 = I/O, UTF-8, or docker error   2 = invalid flag or CLI usage
+  0 ok   1 I/O, UTF-8, or Docker error   2 invalid flag, bad config, or no log sources
 """
 }
