@@ -1,0 +1,234 @@
+namespace wplog
+
+/// Persistent configuration loaded from `.wplog.json` or `$XDG_CONFIG_HOME/wplog/config.json`.
+@derive(std.Json)
+pub struct WplogConfig {
+    @std.Json(omit_empty)
+    pub docker: str = ""
+}
+
+/// JSON summary returned by `wplog skill install --json`.
+@derive(std.Json)
+pub struct SkillInstallReport {
+    pub installed: str
+    pub scope: str
+}
+
+/// JSON summary returned by `wplog init --json`.
+@derive(std.Json)
+pub struct InitReport {
+    @std.Json(omit_empty)
+    pub config_path: str
+    @std.Json(omit_empty)
+    pub docker: str
+    @std.Json(omit_empty)
+    pub skill_path: str
+}
+
+/// Read and decode a JSON config file if it exists. Returns `.None` when absent.
+priv fn read_config_file(path: str) -> Option<WplogConfig> needs { std.sys.Fs } fails { BadArg } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .None }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail BadArg {
+            code: "invalid_config",
+            flag: "",
+            value: path.clone(),
+            hint: "could not read config file '$path'",
+        },
+    }
+    let cfg = std.json.decode<WplogConfig>(text) catch {
+        std.json.Bad { .. } => fail BadArg {
+            code: "invalid_config",
+            flag: "",
+            value: path.clone(),
+            hint: "invalid JSON in '$path' (expected e.g. {\"docker\":\"my_container\"})",
+        },
+    }
+    .Some(cfg)
+}
+
+/// Walk upward from `start_dir` looking for `.wplog.json`.
+pub fn find_project_config(start_dir: str) -> Option<WplogConfig> needs { std.sys.Fs } fails { BadArg } {
+    if start_dir.is_empty() {
+        return read_config_file(".wplog.json")?
+    }
+    let dir = std.path.normalize(start_dir)
+    loop (depth: u64 = 0) {
+        if depth >= 16 {
+            break .None
+        }
+        let candidate = std.path.join(dir, ".wplog.json")
+        if read_config_file(candidate)? is .Some(cfg) {
+            break .Some(cfg)
+        }
+        let parent = std.path.parent(dir) catch { NotFound => break .None }
+        if parent == dir || parent.is_empty() {
+            break .None
+        }
+        dir = parent
+        continue(depth + 1)
+    }
+}
+
+/// Resolve the XDG global config path (`$XDG_CONFIG_HOME/wplog/config.json` or `~/.config/wplog/config.json`).
+pub fn global_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return .Some(std.path.join(xdg, "wplog/config.json"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some(std.path.join(home, ".config/wplog/config.json"))
+    }
+    .None
+}
+
+/// Resolve the target config file path (`.wplog.json` when `local` is true, else global XDG path).
+pub fn target_config_path(local: bool) -> str needs { std.sys.Env } fails { BadArg } {
+    if local {
+        let pwd = std.sys.Env.var("PWD") ?? ""
+        if pwd.is_empty() {
+            return ".wplog.json"
+        }
+        return std.path.join(pwd, ".wplog.json")
+    }
+    let .Some(path) = global_config_path() else {
+        fail BadArg {
+            code: "no_home",
+            flag: "",
+            value: "",
+            hint: "HOME and XDG_CONFIG_HOME are unset; pass --local to write .wplog.json",
+        }
+    }
+    path
+}
+
+/// Write `cfg` as pretty-formatted JSON to `path`, creating parent directories as needed.
+pub fn write_config_file(path: str, cfg: WplogConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let raw = std.json.encode(cfg)
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+    pretty.push("\n")
+    std.sys.Fs.write(path, std.bytes.of_str(pretty))?
+}
+
+/// Resolve effective Docker target following standard CLI precedence:
+/// 1. CLI `--docker` flag / `WPLOG_DOCKER` env var (already bound into `flag_or_env`)
+/// 2. Project-local `.wplog.json` (walking upward from `$PWD` or `.`)
+/// 3. Global XDG config (`$XDG_CONFIG_HOME/wplog/config.json` or `~/.config/wplog/config.json`)
+pub fn resolve_docker_target(flag_or_env: str) -> str needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
+    if !flag_or_env.is_empty() {
+        return flag_or_env.clone()
+    }
+    let start = std.sys.Env.var("PWD") ?? ""
+    if find_project_config(start)? is .Some(proj) && !proj.docker.is_empty() {
+        return proj.docker
+    }
+    if global_config_path() is .Some(gpath) {
+        if read_config_file(gpath)? is .Some(gcfg) && !gcfg.docker.is_empty() {
+            return gcfg.docker
+        }
+    }
+    ""
+}
+
+/// Resolve the target Agent Skill path (`~/.agents/skills/wplog/SKILL.md` or `.agents/skills/wplog/SKILL.md`).
+pub fn target_skill_path(local: bool) -> str needs { std.sys.Env } fails { BadArg } {
+    if local {
+        let pwd = std.sys.Env.var("PWD") ?? ""
+        if pwd.is_empty() {
+            return ".agents/skills/wplog/SKILL.md"
+        }
+        return std.path.join(pwd, ".agents/skills/wplog/SKILL.md")
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        fail BadArg {
+            code: "no_home",
+            flag: "",
+            value: "",
+            hint: "HOME is unset; pass --local to install into .agents/skills/wplog/SKILL.md",
+        }
+    }
+    if home.is_empty() {
+        fail BadArg {
+            code: "no_home",
+            flag: "",
+            value: "",
+            hint: "HOME is empty; pass --local to install into .agents/skills/wplog/SKILL.md",
+        }
+    }
+    std.path.join(home, ".agents/skills/wplog/SKILL.md")
+}
+
+/// Write the bundled `SKILL.md` to `path`, creating parent directories as needed.
+pub fn install_skill_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(skill_markdown()))?
+}
+
+/// Canonical `SKILL.md` embedded in the binary so `wplog skill install` stays in sync.
+pub fn skill_markdown() -> str {
+    """
+---
+name: wplog
+description: Browse, filter, deduplicate, and inspect WordPress `debug.log` and `wc-logs/*.log` files (local or inside Docker) with token-bounded JSON output. Use whenever debugging WordPress errors, PHP stack traces, plugin/webhook logs, or checking what happened in a local WordPress container.
+---
+
+# wplog
+
+Use `wplog` instead of raw `tail`/`grep`/`docker exec cat` when inspecting WordPress logs. It groups multi-line PHP stack traces, deduplicates repeated entries (normalizing request IDs), trims WordPress core frames, strips verbose `CONTEXT: {...}` blobs, and caps output cleanly without breaking JSON.
+
+## Preferred agent workflow
+
+1. **Discover logs first** (fast, bounded, shows entry & error counts):
+   ```bash
+   wplog list --json
+   # or with an explicit container:
+   wplog list --docker <container> -n 10 --json
+   ```
+2. **Fetch recent errors in one bounded JSON call:**
+   ```bash
+   wplog logs --since 10m -l error --dedup --compact --app-only --max-bytes 12000 --json
+   ```
+3. **Narrow to one log source or search term with surrounding context:**
+   ```bash
+   wplog logs -s debug -l warning --app-only -n 15 --json
+   wplog logs -s fatal-errors -g "Uncaught" -C 2 --json
+   ```
+4. **Inspect full `CONTEXT` / JSON payload for a specific entry:**
+   Drop `--compact` and filter by a unique substring or request ID:
+   ```bash
+   wplog logs -s my-plugin -g "<request-id>" --pretty-json
+   ```
+
+## Key flags (`wplog logs`)
+
+| Flag | Purpose |
+|---|---|
+| `--docker <name>` | Target a Docker container (falls back to `WPLOG_DOCKER`, `.wplog.json`, or `~/.config/wplog/config.json`) |
+| `-s, --source <name>` | Filter log files by short name/filename *before* reading (`debug`, `fatal-errors`, etc.) |
+| `-l, --level <lvl>` | Minimum severity: `debug`, `info`, `notice`, `warning`, `error`, `critical` |
+| `-g, --grep <text>` | Case-insensitive substring match across message and stack trace |
+| `--since <win>` | Relative window (`30s`, `5m`, `2h`, `1d`) or RFC3339 timestamp |
+| `-C, --context <n>` | Include `n` entries before and after each match |
+| `-n, --limit <n>` | Keep only the last `n` matching entries |
+| `--dedup` | Collapse repeated `(level, normalized_message)` entries with `count`, `first_seen`, `last_seen` |
+| `--compact` | Strip inline `CONTEXT: {...}` JSON blobs for dense scanning |
+| `--app-only` | Collapse `wp-includes/` / `wp-admin/` stack frames, keeping plugin/theme frames |
+| `--max-bytes <n>` | Hard output byte cap; drops oldest entries first and never produces broken JSON |
+| `--json` | Structured envelope: `{"summary":{"sources":[...],"total":N,"matched":N,"returned":N,"truncated":bool,"next":"...","by_level":[...]},"entries":[...]}` |
+| `-f, --follow` | Live-stream new entries (NDJSON when combined with `--json`) |
+
+## Contracts
+
+* **Exit codes:** `0` = success, `1` = I/O, UTF-8, or Docker error, `2` = invalid flag/config or no log sources found.
+* **JSON errors (`--json`):** Emits `{"error":{"code":"...","flag":"...","message":"...","hint":"..."}}` to `stdout`.
+* **Streams:** `stdout` is pure data; `stderr` carries human context and `Next:` hints.
+* Run `wplog guide` for a quick inline reference.
+"""
+}

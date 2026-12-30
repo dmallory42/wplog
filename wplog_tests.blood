@@ -1,0 +1,282 @@
+namespace wplog
+
+test "parses WordPress debug.log with multi-line PHP stack trace and epoch" {
+    let raw = """
+[30-Dec-2026 09:32:41 UTC] PHP Fatal error: Uncaught Error: Call to undefined method My_Plugin::foo() in /var/www/html/wp-content/plugins/my-plugin/includes/class-my-plugin.php:42
+Stack trace:
+#0 /var/www/html/wp-includes/class-wp-hook.php(324): My_Plugin::init()
+#1 /var/www/html/wp-includes/plugin.php(517): WP_Hook->apply_filters()
+#2 /var/www/html/wp-content/plugins/my-plugin/includes/class-my-plugin.php(99): do_action()
+#3 {main}
+  thrown in /var/www/html/wp-content/plugins/my-plugin/includes/class-my-plugin.php on line 42
+[30-Dec-2026 09:32:45 UTC] PHP Warning: Undefined array key "method" in /var/www/html/wp-content/plugins/my-plugin/includes/class-handler.php on line 188
+"""
+    let entries = parse_log(raw, "debug.log")
+    assert entries.len() == 2
+    assert entries[0].source == "wp"
+    assert entries[0].level == "CRITICAL"
+    assert entries[0].epoch_secs > 0
+    assert format_date_utc(entries[0].epoch_secs) == "2026-12-30"
+    assert format_time_utc(entries[0].epoch_secs) == "09:32:41"
+    assert entries[1].epoch_secs == entries[0].epoch_secs + 4
+
+    let trimmed = trim_app_frames(entries[0].body)
+    assert trimmed.len() == 5
+    assert trimmed[1] == "… (2 WP core frames omitted)"
+    assert trimmed[2].contains("my-plugin")
+    assert trimmed[3] == "… (1 WP core frame omitted)"
+}
+
+test "visual formatting helpers: short names, byte sizes, commas, and grep highlight" {
+    assert short_log_name("debug.log") == "debug.log"
+    assert short_log_name("my-plugin-2026-12-30-fe85fb72d78072432d1d9c926a98a829.log") == "my-plugin"
+    assert short_log_display("my-plugin-2026-12-30-fe85fb72d78072432d1d9c926a98a829.log") == "my-plugin (12-30)"
+    assert format_bytes_human(113) == "113 B"
+    assert format_bytes_human(19399) == "18.9 KB"
+    assert format_bytes_human(8693413) == "8.3 MB"
+    assert format_count_commas(42) == "42"
+    assert format_count_commas(4142) == "4,142"
+    assert format_count_commas(1234567) == "1,234,567"
+
+    let hi = highlight_grep("Webhook Timeout Error", "timeout", true)
+    assert hi.contains("\x1b[1;30;43mTimeout\x1b[0m")
+    assert highlight_grep("Webhook Timeout Error", "timeout", false) == "Webhook Timeout Error"
+}
+
+test "strips inline CONTEXT with --compact" {
+    let raw = """
+2026-12-30T09:32:41+00:00 INFO API REQUEST: GET https://example.com/rates CONTEXT: {"HTTP_USER_AGENT":"Mozilla/5.0"}
+2026-12-30T09:32:42+00:00 ERROR Webhook failed
+CONTEXT: {"order_id":991}
+"""
+    let entries = parse_log(raw, "plugin.log")
+    let compact = filter_entries(entries, ["plugin.log"], Filter {
+        min_level: .Unknown,
+        grep: "",
+        since_secs: 0,
+        context: 0,
+        limit: 0,
+        dedup: false,
+        app_only: false,
+        compact: true,
+    })
+    assert compact.entries[0].message == "API REQUEST: GET https://example.com/rates [context omitted]"
+    assert compact.entries[1].body.is_empty()
+}
+
+test "dedup normalizes leading and parenthesized hex correlation IDs" {
+    let raw = """
+2026-12-29T22:49:19+00:00 ERROR 6b3438ef68c97-0004 Sorry, you cannot access this resource. (auth_failure)
+2026-12-29T23:05:49+00:00 ERROR 6b343ccd9ca53-0002 Sorry, you cannot access this resource. (auth_failure)
+2026-12-30T09:57:56+00:00 INFO 6b34d5a47737f-0001 API REQUEST (6b34d5a486f25): GET /rates
+2026-12-30T09:58:00+00:00 INFO 6b34d5a999999-0001 API REQUEST (6b34d5aaaaaaa): GET /rates
+"""
+    let entries = parse_log(raw, "")
+    let res = filter_entries(entries, [], Filter {
+        min_level: .Unknown,
+        grep: "",
+        since_secs: 0,
+        context: 0,
+        limit: 0,
+        dedup: true,
+        app_only: false,
+        compact: false,
+    })
+    assert res.entries.len() == 2
+    assert res.entries[0].count == 2
+    assert res.entries[0].first_seen == "2026-12-29T22:49:19+00:00"
+    assert res.entries[0].last_seen == "2026-12-29T23:05:49+00:00"
+    assert res.entries[1].count == 2
+}
+
+test "context includes surrounding entries without duplicates" {
+    let raw = """
+2026-12-30T09:30:00+00:00 INFO Step 1
+2026-12-30T09:30:01+00:00 DEBUG Request body
+2026-12-30T09:30:02+00:00 ERROR Boom
+2026-12-30T09:30:03+00:00 INFO Cleanup
+2026-12-30T09:30:04+00:00 INFO Unrelated
+"""
+    let entries = parse_log(raw, "")
+    let res = filter_entries(entries, [], Filter {
+        min_level: .Error,
+        grep: "",
+        since_secs: 0,
+        context: 1,
+        limit: 0,
+        dedup: false,
+        app_only: false,
+        compact: false,
+    })
+    assert res.matched == 1
+    assert res.entries.len() == 3
+    assert res.entries[0].message == "Request body"
+    assert res.entries[1].message == "Boom"
+    assert res.entries[2].message == "Cleanup"
+}
+
+test "since cutoff and structured JSON error payload" {
+    let now = parse_timestamp_secs("2026-12-30T09:40:00Z")
+    assert parse_since_cutoff("5m", now)? == parse_timestamp_secs("2026-12-30T09:35:00Z")
+    assert (try parse_level_strict("bogus")) is .Err(BadArg { code: "invalid_arg", flag: "--level", .. })
+
+    let err_json = format_json_error(ErrorDetail {
+        code: "invalid_arg",
+        flag: "--level",
+        message: "invalid value 'bogus' for --level",
+        hint: "expected one of: debug",
+    })
+    let decoded = std.json.decode<ErrorReport>(err_json.trim())?
+    assert decoded.error.code == "invalid_arg"
+    assert decoded.error.flag == "--level"
+}
+
+test "JSON envelope includes sources, concrete next command, and respects max_bytes" {
+    let raw = """
+2026-12-30T09:30:00+00:00 ERROR First error
+2026-12-30T09:31:00+00:00 ERROR Second error
+2026-12-30T09:32:00+00:00 ERROR Third error
+2026-12-30T09:33:00+00:00 ERROR Fourth error
+"""
+    let entries = parse_log(raw, "debug.log")
+    let res = filter_entries(entries, ["debug.log"], Filter {
+        min_level: .Error,
+        grep: "",
+        since_secs: 0,
+        context: 0,
+        limit: 0,
+        dedup: false,
+        app_only: true,
+        compact: false,
+    })
+    let encoded = format_json_report(res, "--docker wp", 560)
+    assert encoded.len() <= 560
+    let decoded = std.json.decode<AgentReport>(encoded.trim())?
+    assert decoded.summary.truncated
+    assert decoded.summary.sources.len() == 1
+    assert decoded.summary.sources[0] == "debug.log"
+    assert decoded.summary.next.contains("wplog logs --docker wp")
+    assert decoded.summary.next.contains("--compact")
+    assert !decoded.summary.next.contains("--app-only")
+}
+
+test "subcommand logs separates stdout data from stderr chrome and handles empty state" {
+    let wp = "[30-Dec-2026 09:32:42 UTC] PHP Warning: Slow query\n"
+    let wc = """
+2026-12-30T09:32:41+00:00 INFO Request started
+2026-12-30T09:32:43+00:00 ERROR Webhook failed
+"""
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/site/wp-content/uploads/wc-logs")?
+        std.sys.Fs.write("/site/wp-content/debug.log", std.bytes.of_str(wp))?
+        std.sys.Fs.write("/site/wp-content/uploads/wc-logs/plugin.log", std.bytes.of_str(wc))?
+
+        let cmd = cli.parse<Cli>(["logs", "/site/wp-content/debug.log", "/site/wp-content/uploads/wc-logs/plugin.log"])?
+        run(cmd)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        // Pure data on stdout: date header + entries, no "Reading 2 logs" chrome.
+        assert !out.contains("Reading 2 logs")
+        assert out.contains("── 2026-12-30")
+        assert out.contains("09:32:41")
+        assert err.contains("Reading 2 logs")
+
+        // Empty state: stdout empty, helpful guidance on stderr.
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let empty_cmd = cli.parse<Cli>(["logs", "-l", "critical", "/site/wp-content/debug.log"])?
+        run(empty_cmd)?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("No entries matched")
+    }
+}
+
+test "subcommands list, stats, and guide work end-to-end" {
+    let wp = "[30-Dec-2026 09:32:42 UTC] PHP Fatal error: Boom\n"
+    let wc = "2026-12-30T09:32:41+00:00 INFO All good\n"
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/site/wp-content/uploads/wc-logs")?
+        std.sys.Fs.write("/site/wp-content/debug.log", std.bytes.of_str(wp))?
+        std.sys.Fs.write("/site/wp-content/uploads/wc-logs/plugin.log", std.bytes.of_str(wc))?
+
+        let list_cmd = cli.parse<Cli>(["list", "-n", "1", "--json", "/site"])?
+        run(list_cmd)?
+        let report = std.json.decode<DiscoveryReport>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert report.total_found == 2
+        assert report.returned == 1
+        assert report.logs[0].name == "debug.log"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let stats_cmd = cli.parse<Cli>(["stats", "/site/wp-content/debug.log"])?
+        run(stats_cmd)?
+        let stats_out = std.sys.Stdio.Capture.stdout_text()?
+        assert stats_out.contains("CRIT")
+        assert stats_out.contains("█")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let guide_cmd = cli.parse<Cli>(["guide"])?
+        run(guide_cmd)?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("WPLOG_DOCKER")
+    }
+}
+
+test "source filter matches short names and filenames case-insensitively" {
+    let paths: Vec<str> = [
+        "/var/www/html/wp-content/debug.log",
+        "/var/www/html/wp-content/uploads/wc-logs/my-plugin-2026-12-30-fe85fb72d78072432d1d9c926a98a829.log",
+        "/var/www/html/wp-content/uploads/wc-logs/other-plugin-2026-12-30-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.log",
+    ]
+    let only_wp = filter_paths_by_source(paths, "MY-PLUGIN")
+    assert only_wp.len() == 1
+    assert only_wp[0].contains("my-plugin")
+
+    let only_dbg = filter_paths_by_source(paths, "debug")
+    assert only_dbg.len() == 1
+    assert only_dbg[0].ends_with("debug.log")
+}
+
+test "config precedence: flag/env > project .wplog.json (upward) > XDG global config" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/user/.config/wplog")?
+        std.sys.Fs.make_dir_all("/work/repo/sub/deep")?
+        std.sys.Fs.write("/home/user/.config/wplog/config.json", std.bytes.of_str("{\"docker\":\"global_wp\"}"))?
+        std.sys.Env.Test.set("HOME", "/home/user")
+        std.sys.Env.Test.set("PWD", "/work/repo/sub/deep")
+
+        // 1. Falls back to XDG global config when no project config exists.
+        assert resolve_docker_target("")? == "global_wp"
+
+        // 2. Project .wplog.json in parent directory overrides global config.
+        std.sys.Fs.write("/work/repo/.wplog.json", std.bytes.of_str("{\"docker\":\"project_wp\"}"))?
+        assert resolve_docker_target("")? == "project_wp"
+
+        // 3. Explicit CLI flag / WPLOG_DOCKER env overrides everything.
+        assert resolve_docker_target("flag_wp")? == "flag_wp"
+    }
+}
+
+test "wplog skill install and wplog init write SKILL.md and config.json cleanly" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("PWD", "/work/my-site")
+
+        let init_cmd = cli.parse<Cli>(["init", "--docker", "wp_local", "--yes", "--json"])?
+        run(init_cmd)?
+        let report = std.json.decode<InitReport>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert report.docker == "wp_local"
+        assert report.config_path == "/home/dev/.config/wplog/config.json"
+        assert report.skill_path == "/home/dev/.agents/skills/wplog/SKILL.md"
+        assert resolve_docker_target("")? == "wp_local"
+        assert std.sys.Fs.read_text("/home/dev/.agents/skills/wplog/SKILL.md")?.contains("name: wplog")
+
+        // Local skill install writes into project `.agents/skills/wplog/SKILL.md`.
+        std.sys.Stdio.Capture.clear_stdout()
+        let skill_cmd = cli.parse<Cli>(["skill", "install", "--local", "--json"])?
+        run(skill_cmd)?
+        let srep = std.json.decode<SkillInstallReport>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert srep.scope == "local"
+        assert srep.installed == "/work/my-site/.agents/skills/wplog/SKILL.md"
+        assert std.sys.Fs.exists("/work/my-site/.agents/skills/wplog/SKILL.md")?
+    }
+}

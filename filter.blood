@@ -1,0 +1,804 @@
+namespace wplog
+
+/// Output format for `wplog logs`.
+@derive(Copy, Eq)
+pub enum OutputFormat {
+    Human
+    Json
+    Ndjson
+}
+
+/// Strictly parse `--format` value with actionable error message.
+pub fn parse_format_strict(raw: str) -> OutputFormat fails { BadArg } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "" | "human" => .Human,
+        "json" | "agent" => .Json,
+        "ndjson" | "jsonl" => .Ndjson,
+        _ => fail BadArg {
+            code: "invalid_arg",
+            flag: "--format",
+            value: raw.clone(),
+            hint: "expected one of: human, json, ndjson",
+        },
+    }
+}
+
+/// Filtering and transformation options for log queries.
+pub struct Filter {
+    pub min_level: LogLevel
+    pub grep: str
+    pub since_secs: i64
+    pub context: u64
+    pub limit: u64
+    pub dedup: bool
+    pub app_only: bool
+    pub compact: bool
+}
+
+/// Result of filtering/deduping entries before output-budget truncation.
+pub struct FilterResult {
+    pub sources: Vec<str>
+    pub total: u64
+    pub matched: u64
+    pub deduplicated: bool
+    pub app_only: bool
+    pub compact: bool
+    pub truncated: bool
+    pub grep: str
+    pub entries: Vec<LogEntry>
+}
+
+/// Summary count for a single severity level.
+@derive(std.Json)
+pub struct LevelCount {
+    pub level: str
+    pub count: u64
+}
+
+/// High-level summary returned alongside entries in `--json` / `--format=json`.
+@derive(std.Json)
+pub struct AgentSummary {
+    pub sources: Vec<str>
+    pub total: u64
+    pub matched: u64
+    pub returned: u64
+    pub deduplicated: bool
+    pub truncated: bool
+    @std.Json(omit_empty)
+    pub next: str
+    pub by_level: Vec<LevelCount>
+}
+
+/// Single-call structured report envelope for AI agents.
+@derive(std.Json)
+pub struct AgentReport {
+    pub summary: AgentSummary
+    pub entries: Vec<LogEntry>
+}
+
+/// Structured stats report for `wplog stats --json`.
+@derive(std.Json)
+pub struct StatsReport {
+    pub sources: Vec<str>
+    pub total: u64
+    pub matched: u64
+    pub by_level: Vec<LevelCount>
+}
+
+/// Structured error detail for `--json` mode.
+@derive(std.Json)
+pub struct ErrorDetail {
+    pub code: str
+    @std.Json(omit_empty)
+    pub flag: str
+    pub message: str
+    @std.Json(omit_empty)
+    pub hint: str
+}
+
+/// Structured error envelope for `--json` mode.
+@derive(std.Json)
+pub struct ErrorReport {
+    pub error: ErrorDetail
+}
+
+/// Split output streams so `stdout` stays pure data while `stderr` carries header/footer chrome.
+pub struct RenderedOutput {
+    pub header_err: str
+    pub stdout: str
+    pub footer_err: str
+}
+
+/// Formatting options for human-readable terminal output.
+pub struct FormatOptions {
+    pub use_color: bool
+    pub pretty_json: bool
+    pub max_bytes: u64
+    pub target_hint: str
+    pub filter_desc: str
+}
+
+/// Sort entries chronologically by `epoch_secs` (preserving input order for unparsed/equal timestamps).
+pub fn sort_chronological(mut entries: Vec<LogEntry>) {
+    entries.sort_by { a, b =>
+        if a.epoch_secs < b.epoch_secs {
+            Ordering.Less
+        } else if a.epoch_secs > b.epoch_secs {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+/// Check whether `entry` satisfies all configured filter predicates.
+pub fn matches_filter(entry: LogEntry, f: Filter) -> bool {
+    if f.since_secs > 0 && entry.epoch_secs > 0 && entry.epoch_secs < f.since_secs {
+        return false
+    }
+
+    let entry_lvl = parse_level(entry.level)
+    if f.min_level.rank() > 0 && entry_lvl.rank() < f.min_level.rank() {
+        return false
+    }
+
+    if !f.grep.is_empty() {
+        let needle = std.text.ascii_lower_str(f.grep)
+        if !entry_contains_ci(entry, needle) {
+            return false
+        }
+    }
+
+    true
+}
+
+priv fn entry_contains_ci(entry: LogEntry, lower_needle: str) -> bool {
+    if std.text.ascii_lower_str(entry.message).contains(lower_needle) {
+        return true
+    }
+    for line in entry.body {
+        if std.text.ascii_lower_str(line).contains(lower_needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_hex_or_dash(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-'
+}
+
+priv fn has_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_hex_id_token(tok: str) -> bool {
+    if tok.len() < 8 || !has_digit(tok) {
+        return false
+    }
+    for i in 0..tok.len() {
+        if !is_hex_or_dash(tok.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalize per-request correlation IDs (leading hex tokens like `6b3438ef68c97-0004` or
+/// parenthesized hex tokens like `(6b34d5a486f25)`) so `--dedup` collapses repeated events.
+pub fn normalize_for_dedup(msg: str) -> str {
+    let trimmed = msg.trim()
+    let sp = trimmed.find(" ") catch { NotFound => trimmed.len() }
+    let rest = if sp < trimmed.len() {
+        let first = trimmed[0..sp]
+        if is_hex_id_token(first) {
+            trimmed[sp + 1..trimmed.len()].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    }
+
+    let out = ""
+    let n = rest.len()
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break
+        }
+        let open = rest.find_from("(", pos) catch {
+            NotFound => {
+                out.push(rest[pos..n])
+                break
+            },
+        }
+        let close = rest.find_from(")", open + 1) catch {
+            NotFound => {
+                out.push(rest[pos..n])
+                break
+            },
+        }
+        let inner = rest[open + 1..close]
+        if is_hex_id_token(inner) {
+            out.push(rest[pos..open])
+            out.push("(<id>)")
+            continue(close + 1)
+        } else {
+            out.push(rest[pos..close + 1])
+            continue(close + 1)
+        }
+    }
+    out
+}
+
+/// Deduplicate entries with identical `(level, normalized_message)`, preserving order of first
+/// occurrence and recording `count`, `first_seen`, and `last_seen`.
+pub fn dedup_entries(entries: Vec<LogEntry>) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    let index_by_key: Map<str, u64> = Map.new()
+
+    for entry in entries {
+        let norm = normalize_for_dedup(entry.message)
+        let key = "${entry.level}\n$norm"
+        if index_by_key.lookup(key) is .Some(idx) {
+            let existing = out[idx].clone()
+            existing.count += entry.count
+            if existing.first_seen.is_empty() {
+                existing.first_seen = existing.timestamp.clone()
+            }
+            if !entry.timestamp.is_empty() {
+                existing.last_seen = entry.timestamp.clone()
+            }
+            out[idx] = move existing
+        } else {
+            let next_idx = out.len()
+            index_by_key.insert(move key, next_idx)
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+/// Filter `entries`, expand `--context`, strip context if `--compact`, trim stack frames if
+/// `--app-only`, deduplicate if `--dedup`, and apply tail `--limit`.
+pub fn filter_entries(entries: Vec<LogEntry>, sources: Vec<str>, f: Filter) -> FilterResult {
+    let total = entries.len()
+    let include = Vec.filled(total, false)
+    let matched_count: u64 = 0
+
+    for i in 0..total {
+        if matches_filter(entries[i], f) {
+            matched_count += 1
+            let lo = if i > f.context { i - f.context } else { 0 }
+            let hi = if i + f.context + 1 < total { i + f.context + 1 } else { total }
+            for j in lo..hi {
+                include[j] = true
+            }
+        }
+    }
+
+    let selected: Vec<LogEntry> = []
+    for i in 0..total {
+        if include[i] {
+            let item = entries[i].clone()
+            if f.compact {
+                item.message = strip_inline_context(item.message)
+                if item.body.len() > 0 {
+                    item.body = strip_body_context(item.body)
+                }
+            }
+            if f.app_only && item.body.len() > 0 {
+                item.body = trim_app_frames(item.body)
+            }
+            selected.push(move item)
+        }
+    }
+
+    let processed = if f.dedup {
+        dedup_entries(selected)
+    } else {
+        selected
+    }
+
+    let truncated = f.limit > 0 && processed.len() > f.limit
+    let final_entries = if truncated {
+        let start = processed.len() - f.limit
+        processed.slice(start, processed.len())
+    } else {
+        processed
+    }
+
+    FilterResult {
+        sources: sources.clone(),
+        total: total,
+        matched: matched_count,
+        deduplicated: f.dedup,
+        app_only: f.app_only,
+        compact: f.compact,
+        truncated: truncated,
+        grep: f.grep.clone(),
+        entries: final_entries,
+    }
+}
+
+priv fn compute_level_counts(entries: Vec<LogEntry>) -> Vec<LevelCount> {
+    let counts: Map<str, u64> = Map.new()
+    for entry in entries {
+        let cur = counts.lookup(entry.level) ?? 0
+        counts.insert(entry.level.clone(), cur + entry.count)
+    }
+    let order = ["CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG", "UNKNOWN"]
+    let out: Vec<LevelCount> = []
+    for lvl in order {
+        if counts.lookup(lvl) is .Some(n) {
+            out.push(LevelCount { level: lvl.clone(), count: n })
+        }
+    }
+    out
+}
+
+/// Build a concrete copy-pasteable next command to narrow truncated results.
+pub fn build_next_command(res: FilterResult, target_hint: str, as_json: bool) -> str {
+    let cmd = "wplog logs"
+    if !target_hint.is_empty() {
+        cmd.push(" $target_hint")
+    }
+    cmd.push(" --since 1h -l error")
+    if !res.deduplicated {
+        cmd.push(" --dedup")
+    }
+    if !res.compact {
+        cmd.push(" --compact")
+    }
+    if !res.app_only {
+        cmd.push(" --app-only")
+    }
+    if as_json {
+        cmd.push(" --json")
+    }
+    cmd
+}
+
+/// Format a structured JSON envelope (`AgentReport`), enforcing `max_bytes` cleanly without
+/// ever emitting invalid/truncated JSON.
+pub fn format_json_report(res: FilterResult, target_hint: str, max_bytes: u64) -> str {
+    let by_level = compute_level_counts(res.entries)
+
+    let kept = res.entries.clone()
+    let truncated = res.truncated
+
+    loop {
+        let returned = kept.len()
+        let next_cmd = if truncated {
+            build_next_command(res, target_hint, true)
+        } else {
+            ""
+        }
+        let report = AgentReport {
+            summary: AgentSummary {
+                sources: res.sources.clone(),
+                total: res.total,
+                matched: res.matched,
+                returned: returned,
+                deduplicated: res.deduplicated,
+                truncated: truncated,
+                next: next_cmd,
+                by_level: by_level.clone(),
+            },
+            entries: kept.clone(),
+        }
+        let encoded = std.json.encode(report)
+        if max_bytes == 0 || encoded.len() + 1 <= max_bytes || kept.is_empty() {
+            let out = encoded
+            out.push("\n")
+            break out
+        }
+        let drop_n: u64 = if kept.len() > 8 { kept.len() / 2 } else { 1 }
+        kept = kept.slice(drop_n, kept.len())
+        truncated = true
+    }
+}
+
+/// Shared output style flags for table and stats renderers.
+@derive(Copy)
+pub struct RenderStyle {
+    pub use_color: bool
+    pub as_json: bool
+}
+
+/// Render a structured JSON error payload.
+pub fn format_json_error(detail: ErrorDetail) -> str {
+    let out = std.json.encode(ErrorReport { error: detail.clone() })
+    out.push("\n")
+    out
+}
+
+/// Highlight case-insensitive occurrences of `needle` inside `text` when `use_color` is true.
+pub fn highlight_grep(text: str, needle: str, use_color: bool) -> str {
+    if !use_color || needle.is_empty() {
+        return text.clone()
+    }
+    let lower_text = std.text.ascii_lower_str(text)
+    let lower_needle = std.text.ascii_lower_str(needle)
+    let nlen = lower_needle.len()
+    if nlen == 0 || lower_text.len() != text.len() {
+        return text.clone()
+    }
+    let out = ""
+    let n = text.len()
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break
+        }
+        let found = lower_text.find_from(lower_needle, pos) catch {
+            NotFound => {
+                out.push(text[pos..n])
+                break
+            },
+        }
+        out.push(text[pos..found])
+        out.push("\x1b[1;30;43m")
+        out.push(text[found..found + nlen])
+        out.push("\x1b[0m")
+        continue(found + nlen)
+    }
+    out
+}
+
+priv fn level_badge(level_str: str, use_color: bool) -> str {
+    if !use_color {
+        match level_str {
+            "CRITICAL" => "CRIT",
+            "ERROR" => "ERR ",
+            "WARNING" => "WARN",
+            "NOTICE" => "NOTE",
+            "INFO" => "INFO",
+            "DEBUG" => "DBG ",
+            _ => "????",
+        }
+    } else {
+        match level_str {
+            "CRITICAL" => "\x1b[1;37;41mCRIT\x1b[0m",
+            "ERROR" => "\x1b[1;31mERR \x1b[0m",
+            "WARNING" => "\x1b[1;33mWARN\x1b[0m",
+            "NOTICE" => "\x1b[36mNOTE\x1b[0m",
+            "INFO" => "\x1b[32mINFO\x1b[0m",
+            "DEBUG" => "\x1b[90mDBG \x1b[0m",
+            _ => "\x1b[37m????\x1b[0m",
+        }
+    }
+}
+
+priv fn level_bar_color(level_str: str, use_color: bool) -> str {
+    if !use_color {
+        return ""
+    }
+    match level_str {
+        "CRITICAL" => "\x1b[1;31m",
+        "ERROR" => "\x1b[31m",
+        "WARNING" => "\x1b[33m",
+        "NOTICE" => "\x1b[36m",
+        "INFO" => "\x1b[32m",
+        "DEBUG" => "\x1b[90m",
+        _ => "\x1b[37m",
+    }
+}
+
+priv fn compute_source_col_width(entries: Vec<LogEntry>) -> u64 {
+    let max_w: u64 = 0
+    for e in entries {
+        if !e.file.is_empty() {
+            let short = truncate_ascii(short_log_name(e.file), 16)
+            if short.len() > max_w {
+                max_w = short.len()
+            }
+        }
+    }
+    max_w
+}
+
+priv fn format_single_human(
+    entry: LogEntry,
+    source_width: u64,
+    grep: str,
+    use_color: bool,
+    pretty_json: bool,
+) -> str {
+    let out = ""
+    let reset = if use_color { "\x1b[0m" } else { "" }
+    let dim = if use_color { "\x1b[90m" } else { "" }
+    let cyan = if use_color { "\x1b[36m" } else { "" }
+    let bold = if use_color { "\x1b[1m" } else { "" }
+
+    let time_str = format_time_utc(entry.epoch_secs)
+    let time_col = if !time_str.is_empty() {
+        time_str
+    } else if !entry.timestamp.is_empty() {
+        truncate_ascii(entry.timestamp, 8)
+    } else {
+        "        "
+    }
+
+    out.push("$dim$time_col$reset  ")
+    out.push(level_badge(entry.level, use_color))
+    out.push("  ")
+
+    if source_width > 0 {
+        let short = if entry.file.is_empty() {
+            ""
+        } else {
+            truncate_ascii(short_log_name(entry.file), 16)
+        }
+        let padded = pad_right(short, source_width)
+        out.push("$dim$padded$reset  ")
+    }
+
+    if entry.count > 1 {
+        out.push("$cyan×${entry.count}$reset ")
+    }
+
+    let raw_msg = if pretty_json {
+        maybe_pretty_json(entry.message)
+    } else {
+        entry.message.clone()
+    }
+    let msg_lines = raw_msg.lines()
+    let gutter_pad = "          "
+    if msg_lines.len() <= 1 {
+        let rendered_msg = highlight_grep(raw_msg, grep, use_color)
+        if entry.level == "CRITICAL" {
+            out.push("$bold$rendered_msg$reset\n")
+        } else {
+            out.push("$rendered_msg\n")
+        }
+    } else {
+        let first = highlight_grep(msg_lines[0], grep, use_color)
+        out.push("$first\n")
+        for i in 1..msg_lines.len() {
+            let sub = highlight_grep(msg_lines[i], grep, use_color)
+            out.push("$gutter_pad$dim│$reset $sub\n")
+        }
+    }
+
+    if entry.count > 1 && !entry.first_seen.is_empty() && !entry.last_seen.is_empty() {
+        out.push("$gutter_pad${dim}seen ${entry.first_seen} → ${entry.last_seen}$reset\n")
+    }
+
+    for line in entry.body {
+        let formatted = if pretty_json {
+            maybe_pretty_json(line)
+        } else {
+            line.clone()
+        }
+        for sub in formatted.lines() {
+            let is_omitted = sub.starts_with("… (")
+            if is_omitted {
+                out.push("$gutter_pad$dim│ $sub$reset\n")
+            } else {
+                let hi = highlight_grep(sub, grep, use_color)
+                out.push("$gutter_pad$dim│$reset $hi\n")
+            }
+        }
+    }
+    out
+}
+
+/// Style options for streaming single entries in `--follow` mode.
+@derive(Copy)
+pub struct StreamStyle {
+    pub use_color: bool
+    pub pretty_json: bool
+}
+
+/// Format a single entry for live `--follow` streaming.
+pub fn format_stream_entry(
+    entry: LogEntry,
+    source_width: u64,
+    grep: str,
+    style: StreamStyle,
+) -> str {
+    format_single_human(entry, source_width, grep, style.use_color, style.pretty_json)
+}
+
+/// Format entries for terminal output with strict `stdout` / `stderr` separation.
+pub fn format_human(res: FilterResult, opts: FormatOptions) -> RenderedOutput {
+    let dim = if opts.use_color { "\x1b[90m" } else { "" }
+    let reset = if opts.use_color { "\x1b[0m" } else { "" }
+    let yellow = if opts.use_color { "\x1b[33m" } else { "" }
+
+    let header_err = ""
+    if res.sources.len() > 0 {
+        let src_count = res.sources.len()
+        let plural = if src_count == 1 { "log" } else { "logs" }
+        let names: Vec<str> = []
+        let show_n = if src_count > 3 { 3 } else { src_count }
+        for i in 0..show_n {
+            names.push(short_log_name(res.sources[i]))
+        }
+        let joined = std.text.join(names, ", ")
+        let extra = if src_count > 3 { ", +${src_count - 3} more" } else { "" }
+        header_err.push("${dim}Reading $src_count $plural ($joined$extra)$reset\n")
+    }
+
+    if res.entries.is_empty() {
+        let total_fmt = format_count_commas(res.total)
+        let fdesc = if opts.filter_desc.is_empty() { "" } else { " (${opts.filter_desc})" }
+        let footer = "${yellow}No entries matched$reset out of $total_fmt scanned$fdesc.\n"
+        if res.total > 0 {
+            let next = build_next_command(res, opts.target_hint, false)
+            footer.push("${dim}Try: $next$reset\n")
+        }
+        return RenderedOutput { header_err: header_err, stdout: "", footer_err: footer }
+    }
+
+    let source_width = compute_source_col_width(res.entries)
+    let chunks: Vec<str> = []
+    let dates: Vec<str> = []
+    for entry in res.entries {
+        dates.push(format_date_utc(entry.epoch_secs))
+        chunks.push(format_single_human(entry, source_width, res.grep, opts.use_color, opts.pretty_json))
+    }
+
+    let kept_start: u64 = 0
+    let truncated = res.truncated
+
+    if opts.max_bytes > 0 {
+        let used: u64 = 0
+        let i = chunks.len()
+        loop {
+            if i == 0 {
+                break
+            }
+            let idx = i - 1
+            let clen = chunks[idx].len()
+            if used + clen > opts.max_bytes && used > 0 {
+                kept_start = i
+                truncated = true
+                break
+            }
+            used += clen
+            i -= 1
+        }
+    }
+
+    let stdout_out = ""
+    let last_date = ""
+    for i in kept_start..chunks.len() {
+        let d = dates[i]
+        if !d.is_empty() && d != last_date {
+            if !stdout_out.is_empty() {
+                stdout_out.push("\n")
+            }
+            stdout_out.push("$dim── $d ──────────────────────────────────────────$reset\n")
+            last_date = d.clone()
+        }
+        stdout_out.push(chunks[i])
+    }
+
+    let footer_err = ""
+    if truncated {
+        let returned = chunks.len() - kept_start
+        let matched_fmt = format_count_commas(res.matched)
+        let total_fmt = format_count_commas(res.total)
+        let next = build_next_command(res, opts.target_hint, false)
+        footer_err.push("\n${dim}Showing $returned of $matched_fmt matching entries ($total_fmt total).$reset\n")
+        footer_err.push("${dim}Next: $next$reset\n")
+    }
+
+    RenderedOutput { header_err: header_err, stdout: stdout_out, footer_err: footer_err }
+}
+
+/// Format entries as newline-delimited JSON (NDJSON), keeping newest entries within `max_bytes`.
+pub fn format_ndjson(entries: Vec<LogEntry>, max_bytes: u64) -> str {
+    let lines: Vec<str> = []
+    for entry in entries {
+        let line = std.json.encode(entry)
+        line.push("\n")
+        lines.push(move line)
+    }
+
+    let start: u64 = 0
+    if max_bytes > 0 {
+        let used: u64 = 0
+        let i = lines.len()
+        loop {
+            if i == 0 {
+                break
+            }
+            let idx = i - 1
+            let llen = lines[idx].len()
+            if used + llen > max_bytes && used > 0 {
+                start = i
+                break
+            }
+            used += llen
+            i -= 1
+        }
+    }
+
+    let out = ""
+    for i in start..lines.len() {
+        out.push(lines[i])
+    }
+    out
+}
+
+/// Format `wplog stats` as a visual bar chart (human) or structured JSON (`StatsReport`).
+pub fn format_stats(res: FilterResult, style: RenderStyle) -> RenderedOutput {
+    let by_level = compute_level_counts(res.entries)
+
+    if style.as_json {
+        let out = std.json.encode(StatsReport {
+            sources: res.sources.clone(),
+            total: res.total,
+            matched: res.matched,
+            by_level: by_level,
+        })
+        out.push("\n")
+        return RenderedOutput { header_err: "", stdout: out, footer_err: "" }
+    }
+
+    let use_color = style.use_color
+
+    let dim = if use_color { "\x1b[90m" } else { "" }
+    let reset = if use_color { "\x1b[0m" } else { "" }
+    let bold = if use_color { "\x1b[1m" } else { "" }
+
+    let header_err = ""
+    if res.sources.len() > 0 {
+        let n = res.sources.len()
+        let plural = if n == 1 { "log" } else { "logs" }
+        header_err.push("${dim}Analyzed $n $plural$reset\n")
+    }
+
+    let out = ""
+    let total_fmt = format_count_commas(res.total)
+    let matched_fmt = format_count_commas(res.matched)
+    out.push("${bold}Entries:$reset $matched_fmt matched")
+    if res.matched != res.total {
+        out.push(" $dim($total_fmt total)$reset")
+    }
+    out.push("\n\n")
+
+    if by_level.is_empty() {
+        out.push("${dim}No entries found.$reset\n")
+        return RenderedOutput { header_err: header_err, stdout: out, footer_err: "" }
+    }
+
+    let max_count: u64 = 1
+    let sum_count: u64 = 0
+    for lc in by_level {
+        if lc.count > max_count {
+            max_count = lc.count
+        }
+        sum_count += lc.count
+    }
+
+    let bar_width: u64 = 24
+    for lc in by_level {
+        let badge = level_badge(lc.level, use_color)
+        let col = level_bar_color(lc.level, use_color)
+        let filled = (lc.count * bar_width + max_count / 2) / max_count
+        let bar_filled = if filled == 0 && lc.count > 0 { 1 } else { filled }
+        let bar = ""
+        for _ in 0..bar_filled {
+            bar.push("█")
+        }
+        let empty = ""
+        for _ in bar_filled..bar_width {
+            empty.push("░")
+        }
+        let count_str = pad_left(format_count_commas(lc.count), 7)
+        let pct = if sum_count > 0 { (lc.count * 100 + sum_count / 2) / sum_count } else { 0 }
+        let pct_str = pad_left("$pct%", 4)
+        out.push("  $badge  $col$bar$reset$dim$empty$reset  $count_str  $dim$pct_str$reset\n")
+    }
+
+    RenderedOutput { header_err: header_err, stdout: out, footer_err: "" }
+}

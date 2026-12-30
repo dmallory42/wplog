@@ -1,0 +1,775 @@
+namespace wplog
+
+/// WordPress log browser for humans and AI agents.
+@derive(cli.Command)
+@cli.Command(
+    name: "wplog",
+    version: "0.5.0",
+    after_help: "Examples:\n  wplog init\n  wplog list --docker <container>\n  wplog logs -s debug -l error --dedup --compact --app-only\n  wplog logs -s debug -l warning -f\n  wplog skill install\n  wplog guide",
+)
+pub enum Cli {
+    /// Interactive or flag-driven setup: configure default container and install agent skill.
+    Init(InitArgs)
+    /// Discover WordPress log files with sizes, entry counts, and error counts.
+    List(ListArgs)
+    /// Browse, filter, and follow log entries.
+    Logs(LogsArgs)
+    /// Show severity breakdown with visual bars or JSON summary.
+    Stats(StatsArgs)
+    /// Manage the bundled Agent Skill (SKILL.md).
+    Skill(SkillCmd)
+    /// Print a concise machine-readable cheat sheet for AI agents.
+    Guide(GuideArgs)
+}
+
+/// Arguments for `wplog init`.
+@derive(cli.Command)
+pub struct InitArgs {
+    @cli.Command(help: "Default Docker container to save in config", default: "")
+    pub docker: str,
+    @cli.Command(help: "Write project-local .wplog.json and .agents/skills/wplog/SKILL.md instead of global")
+    pub local: bool,
+    @cli.Command(help: "Install the Agent Skill without prompting")
+    pub install_skill: bool,
+    @cli.Command(help: "Skip installing the Agent Skill without prompting")
+    pub no_skill: bool,
+    @cli.Command(short: "y", help: "Non-interactive mode (accept defaults without prompting)")
+    pub yes: bool,
+    @cli.Command(help: "Emit structured JSON summary")
+    pub json: bool,
+    @cli.Command(help: "Disable ANSI color codes")
+    pub no_color: bool,
+}
+
+/// Subcommands for `wplog skill`.
+@derive(Copy, cli.Command)
+pub enum SkillCmd {
+    /// Install SKILL.md into ~/.agents/skills/wplog/ (or .agents/skills/wplog/ with --local).
+    Install(SkillInstallArgs)
+    /// Print the target SKILL.md installation path.
+    Path(SkillPathArgs)
+    /// Print the bundled SKILL.md contents to stdout.
+    Print(GuideArgs)
+}
+
+/// Arguments for `wplog skill install`.
+@derive(Copy, cli.Command)
+pub struct SkillInstallArgs {
+    @cli.Command(help: "Install into project-local .agents/skills/wplog/SKILL.md instead of global")
+    pub local: bool,
+    @cli.Command(help: "Emit structured JSON summary")
+    pub json: bool,
+    @cli.Command(help: "Disable ANSI color codes")
+    pub no_color: bool,
+}
+
+/// Arguments for `wplog skill path`.
+@derive(Copy, cli.Command)
+pub struct SkillPathArgs {
+    @cli.Command(help: "Show project-local .agents/skills/wplog/SKILL.md path")
+    pub local: bool,
+}
+
+/// Arguments for `wplog list`.
+@derive(cli.Command)
+pub struct ListArgs {
+    @cli.Command(env: "WPLOG_DOCKER", help: "Discover logs inside a running Docker container", default: "")
+    pub docker: str,
+    @cli.Command(short: "s", help: "Filter log files by source/filename substring (e.g. debug, fatal-errors)", default: "")
+    pub source: str,
+    @cli.Command(short: "n", help: "Maximum number of newest log files to show (0 = default 15)", default: "0")
+    pub limit: u64,
+    @cli.Command(help: "Emit structured JSON instead of a table")
+    pub json: bool,
+    @cli.Command(help: "Disable ANSI color codes")
+    pub no_color: bool,
+    @cli.Command(positional: true, help: "Directory or log path(s) to scan (default: .)")
+    pub paths: Vec<str>,
+}
+
+/// Arguments for `wplog logs`.
+@derive(cli.Command)
+pub struct LogsArgs {
+    @cli.Command(section: "Source", env: "WPLOG_DOCKER", help: "Read logs from a running Docker container", default: "")
+    pub docker: str,
+    @cli.Command(section: "Source", short: "s", help: "Filter log files by source/filename substring (e.g. debug, fatal-errors)", default: "")
+    pub source: str,
+    @cli.Command(section: "Filtering", short: "l", help: "Minimum severity: debug, info, notice, warning, error, critical", default: "")
+    pub level: str,
+    @cli.Command(section: "Filtering", short: "g", help: "Case-insensitive substring match across message and stack trace", default: "")
+    pub grep: str,
+    @cli.Command(section: "Filtering", help: "Only entries since relative window (30s, 5m, 2h, 1d) or RFC3339", default: "")
+    pub since: str,
+    @cli.Command(section: "Filtering", short: "C", help: "Include N surrounding entries before and after each match", default: "0")
+    pub context: u64,
+    @cli.Command(section: "Filtering", short: "n", help: "Keep only the last N matching entries (default 20 with -f, 0 = all)", default: "0")
+    pub limit: u64,
+    @cli.Command(section: "Noise Control", help: "Collapse repeated entries (normalizing request IDs) with count and timestamps")
+    pub dedup: bool,
+    @cli.Command(section: "Noise Control", help: "Strip inline CONTEXT: {...} JSON blobs for dense scanning")
+    pub compact: bool,
+    @cli.Command(section: "Noise Control", help: "Collapse WordPress core stack frames, keeping plugin/theme frames")
+    pub app_only: bool,
+    @cli.Command(section: "Noise Control", help: "Hard output byte cap; drops oldest entries cleanly without breaking JSON", default: "0")
+    pub max_bytes: u64,
+    @cli.Command(section: "Output", short: "f", help: "Follow active log(s) and stream new entries live (defaults to last 20 backfill)")
+    pub follow: bool,
+    @cli.Command(section: "Output", help: "Pretty-print embedded JSON payloads in human output")
+    pub pretty_json: bool,
+    @cli.Command(section: "Output", help: "Output format: human, json, ndjson", default: "human")
+    pub format: str,
+    @cli.Command(section: "Output", help: "Shorthand for --format json (NDJSON when combined with -f)")
+    pub json: bool,
+    @cli.Command(section: "Output", help: "Disable ANSI color codes (auto-disabled off-TTY or when NO_COLOR is set)")
+    pub no_color: bool,
+    @cli.Command(positional: true, help: "Log file path(s); reads piped stdin or auto-discovers local logs when omitted")
+    pub files: Vec<str>,
+}
+
+/// Arguments for `wplog stats`.
+@derive(cli.Command)
+pub struct StatsArgs {
+    @cli.Command(env: "WPLOG_DOCKER", help: "Read logs from a running Docker container", default: "")
+    pub docker: str,
+    @cli.Command(short: "s", help: "Filter log files by source/filename substring (e.g. debug, fatal-errors)", default: "")
+    pub source: str,
+    @cli.Command(short: "l", help: "Minimum severity: debug, info, notice, warning, error, critical", default: "")
+    pub level: str,
+    @cli.Command(short: "g", help: "Case-insensitive substring filter", default: "")
+    pub grep: str,
+    @cli.Command(help: "Only entries since relative window (30s, 5m, 2h, 1d) or RFC3339", default: "")
+    pub since: str,
+    @cli.Command(help: "Emit structured JSON instead of bar chart")
+    pub json: bool,
+    @cli.Command(help: "Disable ANSI color codes")
+    pub no_color: bool,
+    @cli.Command(positional: true, help: "Log file path(s); reads piped stdin or auto-discovers local logs when omitted")
+    pub files: Vec<str>,
+}
+
+/// Arguments for `wplog guide`.
+@derive(Copy, cli.Command)
+pub struct GuideArgs {}
+
+const DEFAULT_LIST_LIMIT: u64 = 15
+const DEFAULT_DOCKER_FILES: u64 = 5
+const DEFAULT_FOLLOW_BACKFILL: u64 = 20
+const DOCKER_DEBUG_LOG: str = "/var/www/html/wp-content/debug.log"
+
+priv fn select_default_docker_logs(all: Vec<str>, source_query: str) -> Vec<str> {
+    let candidates = filter_paths_by_source(all, source_query)
+    if candidates.len() <= DEFAULT_DOCKER_FILES {
+        return candidates
+    }
+    let picked = candidates.slice(0, DEFAULT_DOCKER_FILES)
+    if source_query.trim().is_empty() &&
+        !picked.contains(DOCKER_DEBUG_LOG) &&
+        candidates.contains(DOCKER_DEBUG_LOG) {
+        picked[DEFAULT_DOCKER_FILES - 1] = DOCKER_DEBUG_LOG.clone()
+    }
+    picked
+}
+
+priv fn should_use_color(no_color: bool) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if no_color {
+        return false
+    }
+    if std.sys.Env.var("NO_COLOR") is .Some(v) && !v.is_empty() {
+        return false
+    }
+    std.sys.Stdio.is_tty(1)
+}
+
+priv struct ResolvedPaths {
+    docker: str
+    paths: Vec<str>
+    from_stdin: bool
+    target_hint: str
+}
+
+priv fn resolve_log_paths(
+    docker: str,
+    files: Vec<str>,
+    source_query: str,
+) -> ResolvedPaths needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero } {
+    let target_hint = if !docker.is_empty() { "--docker $docker" } else { "" }
+    if !source_query.trim().is_empty() {
+        if target_hint.is_empty() {
+            target_hint = "-s $source_query"
+        } else {
+            target_hint.push(" -s $source_query")
+        }
+    }
+
+    if !docker.is_empty() {
+        let paths = if files.is_empty() {
+            let all = docker_list_logs(docker)?
+            select_default_docker_logs(all, source_query)
+        } else {
+            filter_paths_by_source(files, source_query)
+        }
+        return ResolvedPaths { docker: docker.clone(), paths: paths, from_stdin: false, target_hint: target_hint }
+    }
+
+    if !files.is_empty() {
+        let paths = filter_paths_by_source(files, source_query)
+        return ResolvedPaths { docker: "", paths: paths, from_stdin: false, target_hint: target_hint }
+    }
+
+    if !std.sys.Stdio.is_tty(0) {
+        return ResolvedPaths { docker: "", paths: [], from_stdin: true, target_hint: target_hint }
+    }
+
+    let local = filter_paths_by_source(discover_local("."), source_query)
+    if local.is_empty() {
+        fail BadArg {
+            code: "no_sources",
+            flag: "",
+            value: "",
+            hint: "pass a log path, pipe stdin, or set --docker / WPLOG_DOCKER / ~/.config/wplog/config.json",
+        }
+    }
+    ResolvedPaths { docker: "", paths: local, from_stdin: false, target_hint: target_hint }
+}
+
+priv struct LoadedLogs {
+    entries: Vec<LogEntry>
+    sources: Vec<str>
+    target_hint: str
+}
+
+priv fn read_one_source(docker: str, path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if !docker.is_empty() {
+        docker_read_log(docker, path)?
+    } else {
+        std.sys.Fs.read_text(path)?
+    }
+}
+
+priv fn load_logs(
+    docker: str,
+    files: Vec<str>,
+    source_query: str,
+) -> LoadedLogs needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let resolved = resolve_log_paths(docker, files, source_query)?
+    let entries: Vec<LogEntry> = []
+    let sources: Vec<str> = []
+
+    if resolved.from_stdin {
+        sources.push("stdin")
+        let content = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        for e in move parse_log(content, "") {
+            entries.push(move e)
+        }
+        return LoadedLogs { entries: entries, sources: sources, target_hint: resolved.target_hint }
+    }
+
+    let multi = resolved.paths.len() > 1
+    for p in resolved.paths {
+        let base = basename(p)
+        sources.push(base.clone())
+        let content = read_one_source(resolved.docker, p)?
+        let label = if multi { base } else { "" }
+        for e in move parse_log(content, label) {
+            entries.push(move e)
+        }
+    }
+    if multi {
+        sort_chronological(mut entries)
+    }
+    LoadedLogs { entries: entries, sources: sources, target_hint: resolved.target_hint }
+}
+
+priv fn write_rendered(r: RenderedOutput) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !r.header_err.is_empty() {
+        std.sys.Stdio.write_err_bytes(r.header_err)?
+    }
+    if !r.stdout.is_empty() {
+        std.sys.Stdio.write_out(r.stdout)?
+    }
+    if !r.footer_err.is_empty() {
+        std.sys.Stdio.write_err_bytes(r.footer_err)?
+    }
+}
+
+priv fn describe_filters(args: LogsArgs) -> str {
+    let parts: Vec<str> = []
+    if !args.source.is_empty() {
+        parts.push("source=${args.source}")
+    }
+    if !args.level.is_empty() {
+        parts.push("level>=${args.level}")
+    }
+    if !args.since.is_empty() {
+        parts.push("since=${args.since}")
+    }
+    if !args.grep.is_empty() {
+        parts.push("grep='${args.grep}'")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn run_list(args: ListArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let docker = resolve_docker_target(args.docker)?
+    let max_files = if args.limit > 0 { args.limit } else { DEFAULT_LIST_LIMIT }
+    let logs: Vec<DiscoveredLog> = []
+    let total_found: u64 = 0
+    let source_label = ""
+    let target_hint = ""
+
+    if !docker.is_empty() {
+        source_label = "docker:$docker"
+        target_hint = "--docker $docker"
+        let all_paths = filter_paths_by_source(docker_list_logs(docker)?, args.source)
+        total_found = all_paths.len()
+        let take = if all_paths.len() > max_files { max_files } else { all_paths.len() }
+        for i in 0..take {
+            let p = all_paths[i]
+            let content = docker_read_log(docker, p)?
+            logs.push(summarize_log(p, source_label, content))
+        }
+    } else {
+        let roots: Vec<str> = if args.paths.is_empty() { ["."] } else { args.paths.clone() }
+        source_label = std.text.join(roots, ", ")
+        let raw_paths: Vec<str> = []
+        for root in roots {
+            for p in move discover_local(root) {
+                if !raw_paths.contains(p) {
+                    raw_paths.push(move p)
+                }
+            }
+        }
+        let all_paths = filter_paths_by_source(raw_paths, args.source)
+        total_found = all_paths.len()
+        let take = if all_paths.len() > max_files { max_files } else { all_paths.len() }
+        for i in 0..take {
+            let p = all_paths[i]
+            let content = std.sys.Fs.read_text(p)?
+            logs.push(summarize_log(p, "local", content))
+        }
+    }
+
+    let rendered = format_discovery(logs, total_found, source_label, target_hint, RenderStyle {
+        use_color: should_use_color(args.no_color),
+        as_json: args.json,
+    })
+    write_rendered(rendered)?
+}
+
+priv fn run_logs_follow(
+    args: LogsArgs,
+    docker: str,
+    fmt: OutputFormat,
+    filter: Filter,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let resolved = resolve_log_paths(docker, args.files, args.source)?
+    if resolved.from_stdin {
+        fail BadArg {
+            code: "invalid_arg",
+            flag: "--follow",
+            value: "stdin",
+            hint: "--follow requires file path(s) or --docker <container>, not stdin",
+        }
+    }
+
+    let stream_json = fmt is .Json || fmt is .Ndjson
+    let use_color = should_use_color(args.no_color)
+    let dim = if use_color { "\x1b[90m" } else { "" }
+    let reset = if use_color { "\x1b[0m" } else { "" }
+
+    let multi = resolved.paths.len() > 1
+    let source_width: u64 = 0
+    if multi {
+        for p in resolved.paths {
+            let s = truncate_ascii(short_log_name(basename(p)), 16)
+            if s.len() > source_width {
+                source_width = s.len()
+            }
+        }
+    }
+
+    let seen_counts: Map<str, u64> = Map.new()
+    let initial_entries: Vec<LogEntry> = []
+    let sources: Vec<str> = []
+
+    for p in resolved.paths {
+        let base = basename(p)
+        sources.push(base.clone())
+        let content = read_one_source(resolved.docker, p)?
+        let parsed = parse_log(content, if multi { base } else { "" })
+        seen_counts.insert(p.clone(), parsed.len())
+        for e in move parsed {
+            initial_entries.push(move e)
+        }
+    }
+    if multi {
+        sort_chronological(mut initial_entries)
+    }
+
+    let backfill_limit = if args.limit > 0 { args.limit } else { DEFAULT_FOLLOW_BACKFILL }
+    let initial_filter = Filter {
+        min_level: filter.min_level,
+        grep: filter.grep.clone(),
+        since_secs: filter.since_secs,
+        context: filter.context,
+        limit: backfill_limit,
+        dedup: filter.dedup,
+        app_only: filter.app_only,
+        compact: filter.compact,
+    }
+    let res = filter_entries(initial_entries, sources, initial_filter)
+
+    if !stream_json {
+        let n = resolved.paths.len()
+        let plural = if n == 1 { "log" } else { "logs" }
+        std.sys.Stdio.write_err_bytes("${dim}Following $n $plural (Ctrl+C to stop)$reset\n")?
+    }
+
+    let style = StreamStyle { use_color: use_color, pretty_json: args.pretty_json }
+    for e in res.entries {
+        let chunk = if stream_json {
+            let s = std.json.encode(e)
+            s.push("\n")
+            s
+        } else {
+            format_stream_entry(e, source_width, filter.grep, style)
+        }
+        if !std.sys.Stdio.write_out_or_broken_pipe(chunk)? {
+            return
+        }
+    }
+
+    // Poll every 1s for newly appended entries.
+    let live_filter = Filter {
+        min_level: filter.min_level,
+        grep: filter.grep.clone(),
+        since_secs: 0,
+        context: 0,
+        limit: 0,
+        dedup: false,
+        app_only: filter.app_only,
+        compact: filter.compact,
+    }
+    loop {
+        std.sys.Clock.sleep(std.time.seconds(1))
+        let fresh: Vec<LogEntry> = []
+        for p in resolved.paths {
+            let content = read_one_source(resolved.docker, p) catch {
+                std.sys.IoError { .. } | std.sys.Nonzero { .. } | std.Malformed { .. } => continue,
+            }
+            let base = basename(p)
+            let parsed = parse_log(content, if multi { base } else { "" })
+            let prev = seen_counts.lookup(p) ?? 0
+            let start = if parsed.len() < prev { 0 } else { prev }
+            seen_counts.insert(p.clone(), parsed.len())
+            for i in start..parsed.len() {
+                fresh.push(parsed[i].clone())
+            }
+        }
+        if fresh.is_empty() {
+            continue
+        }
+        if multi {
+            sort_chronological(mut fresh)
+        }
+        let filtered = filter_entries(fresh, [], live_filter)
+        for e in filtered.entries {
+            let chunk = if stream_json {
+                let s = std.json.encode(e)
+                s.push("\n")
+                s
+            } else {
+                format_stream_entry(e, source_width, filter.grep, style)
+            }
+            if !std.sys.Stdio.write_out_or_broken_pipe(chunk)? {
+                return
+            }
+        }
+    }
+}
+
+priv fn run_logs(args: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let docker = resolve_docker_target(args.docker)?
+    let fmt = if args.json { OutputFormat.Json } else { parse_format_strict(args.format)? }
+    let min_level = parse_level_strict(args.level)?
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let since_secs = parse_since_cutoff(args.since, now_secs)?
+
+    let filter = Filter {
+        min_level: min_level,
+        grep: args.grep.clone(),
+        since_secs: since_secs,
+        context: args.context,
+        limit: args.limit,
+        dedup: args.dedup,
+        app_only: args.app_only,
+        compact: args.compact,
+    }
+
+    if args.follow {
+        run_logs_follow(args, docker, fmt, filter)?
+        return
+    }
+
+    let loaded = load_logs(docker, args.files, args.source)?
+    let res = filter_entries(loaded.entries, loaded.sources, filter)
+
+    match fmt {
+        .Json => {
+            std.sys.Stdio.write_out(format_json_report(res, loaded.target_hint, args.max_bytes))?
+        },
+        .Ndjson => {
+            std.sys.Stdio.write_out(format_ndjson(res.entries, args.max_bytes))?
+        },
+        .Human => {
+            let rendered = format_human(res, FormatOptions {
+                use_color: should_use_color(args.no_color),
+                pretty_json: args.pretty_json,
+                max_bytes: args.max_bytes,
+                target_hint: loaded.target_hint,
+                filter_desc: describe_filters(args),
+            })
+            write_rendered(rendered)?
+        },
+    }
+}
+
+priv fn run_stats(args: StatsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let docker = resolve_docker_target(args.docker)?
+    let min_level = parse_level_strict(args.level)?
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let since_secs = parse_since_cutoff(args.since, now_secs)?
+
+    let loaded = load_logs(docker, args.files, args.source)?
+
+    let res = filter_entries(loaded.entries, loaded.sources, Filter {
+        min_level: min_level,
+        grep: args.grep.clone(),
+        since_secs: since_secs,
+        context: 0,
+        limit: 0,
+        dedup: false,
+        app_only: false,
+        compact: false,
+    })
+
+    let rendered = format_stats(res, RenderStyle {
+        use_color: should_use_color(args.no_color),
+        as_json: args.json,
+    })
+    write_rendered(rendered)?
+}
+
+priv fn prompt_line(prompt: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.write_err_bytes(prompt)?
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            break
+        }
+        let view = buf.view_of()
+        let has_nl = for i in 0..view.len() {
+            if view[i] == '\n' {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_nl {
+            break
+        }
+    }
+    let text = buf.to_str()?
+    let first = text.lines()
+    if first.is_empty() {
+        ""
+    } else {
+        first[0].trim()
+    }
+}
+
+priv fn run_skill(cmd: SkillCmd) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadArg, std.sys.IoError } {
+    match cmd {
+        .Install(a) => {
+            let path = target_skill_path(a.local)?
+            install_skill_file(path)?
+            let scope = if a.local { "local" } else { "global" }
+            if a.json {
+                let out = std.json.encode(SkillInstallReport { installed: path, scope: scope })
+                out.push("\n")
+                std.sys.Stdio.write_out(out)?
+            } else {
+                let use_color = should_use_color(a.no_color)
+                let green = if use_color { "\x1b[32m" } else { "" }
+                let dim = if use_color { "\x1b[90m" } else { "" }
+                let reset = if use_color { "\x1b[0m" } else { "" }
+                std.sys.Stdio.write_out("${green}✓$reset Installed wplog agent skill ($scope): $path\n")?
+                std.sys.Stdio.write_err_bytes("${dim}Agents scanning ~/.agents/skills/ will now discover wplog automatically.$reset\n")?
+            }
+        },
+        .Path(a) => {
+            let path = target_skill_path(a.local)?
+            std.sys.Stdio.write_out("$path\n")?
+        },
+        .Print(_) => {
+            std.sys.Stdio.write_out(skill_markdown())?
+        },
+    }
+}
+
+priv fn run_init(args: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.Malformed } {
+    let interactive = !args.yes && !args.json && std.sys.Stdio.is_tty(0)
+    let use_color = should_use_color(args.no_color)
+    let green = if use_color { "\x1b[32m" } else { "" }
+    let dim = if use_color { "\x1b[90m" } else { "" }
+    let reset = if use_color { "\x1b[0m" } else { "" }
+
+    let docker = args.docker.trim()
+    if docker.is_empty() && interactive {
+        let existing = resolve_docker_target("")?
+        let hint = if existing.is_empty() { "" } else { " [$existing]" }
+        let ans = prompt_line("Default Docker container$hint (leave blank to skip): ")?
+        docker = if ans.is_empty() { existing } else { ans }
+    }
+
+    let skill_target = target_skill_path(args.local)?
+    let do_skill = if args.no_skill {
+        false
+    } else if args.install_skill || !interactive {
+        true
+    } else {
+        let ans = prompt_line("Install agent skill to $skill_target? [Y/n]: ")?
+        let lower = std.text.ascii_lower_str(ans)
+        lower.is_empty() || lower == "y" || lower == "yes"
+    }
+
+    let config_written = ""
+    if !docker.is_empty() {
+        let cfg_path = target_config_path(args.local)?
+        write_config_file(cfg_path, WplogConfig { docker: docker.clone() })?
+        config_written = cfg_path
+    }
+
+    let skill_written = ""
+    if do_skill {
+        install_skill_file(skill_target)?
+        skill_written = skill_target
+    }
+
+    if args.json {
+        let out = std.json.encode(InitReport {
+            config_path: config_written,
+            docker: docker,
+            skill_path: skill_written,
+        })
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+        return
+    }
+
+    if !config_written.is_empty() {
+        std.sys.Stdio.write_out("${green}✓$reset Saved config: $config_written (docker=$docker)\n")?
+    }
+    if !skill_written.is_empty() {
+        std.sys.Stdio.write_out("${green}✓$reset Installed agent skill: $skill_written\n")?
+    }
+    if config_written.is_empty() && skill_written.is_empty() {
+        std.sys.Stdio.write_err_bytes("${dim}Nothing changed. Pass --docker <name> or run interactively to configure.$reset\n")?
+    } else {
+        std.sys.Stdio.write_err_bytes("\n${dim}Next: wplog list$reset\n")?
+    }
+}
+
+/// Dispatch a parsed `Cli` subcommand.
+pub fn run(cmd: Cli) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    match cmd {
+        .Init(a) => run_init(a)?,
+        .List(a) => run_list(a)?,
+        .Logs(a) => run_logs(a)?,
+        .Stats(a) => run_stats(a)?,
+        .Skill(s) => run_skill(s)?,
+        .Guide(_) => std.sys.Stdio.write_out(agent_help_text())?,
+    }
+}
+
+priv fn argv_wants_json(argv: Vec<str>) -> bool {
+    for i in 0..argv.len() {
+        let a = argv[i]
+        if a == "--json" || a == "--format=json" || a == "--format=agent" {
+            return true
+        }
+        if a == "--format" && i + 1 < argv.len() {
+            let next = argv[i + 1]
+            if next == "json" || next == "agent" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn emit_error(wants_json: bool, detail: ErrorDetail) needs { std.sys.Stdio } {
+    if wants_json {
+        let payload = format_json_error(detail)
+        std.sys.Stdio.write_out(payload) catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("wplog: ${detail.message}"),
+        }
+    } else if detail.hint.is_empty() {
+        std.sys.Stdio.eprintln("wplog: ${detail.message}")
+    } else {
+        std.sys.Stdio.eprintln("wplog: ${detail.message} (${detail.hint})")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv = std.os.args()
+    let wants_json = argv_wants_json(argv)
+    try {
+        let cmd = cli.parse<Cli>(argv)?
+        run(cmd)?
+        0
+    } catch {
+        BadArg { code, flag, value, hint } => {
+            let msg = if flag.is_empty() {
+                if code == "invalid_config" {
+                    "invalid config file '$value'"
+                } else {
+                    "no log sources found"
+                }
+            } else {
+                "invalid value '$value' for $flag"
+            }
+            emit_error(wants_json, ErrorDetail { code: code, flag: flag, message: msg, hint: hint })
+            2
+        },
+        std.sys.IoError { path, .. } => {
+            emit_error(wants_json, ErrorDetail {
+                code: "io_error",
+                flag: "",
+                message: "I/O error reading '$path'",
+                hint: "check that the file exists and is readable",
+            })
+            1
+        },
+        std.sys.Nonzero { .. } => {
+            emit_error(wants_json, ErrorDetail {
+                code: "docker_error",
+                flag: "--docker",
+                message: "docker command failed",
+                hint: "verify the container name and that Docker is running",
+            })
+            1
+        },
+        std.Malformed { at } => {
+            emit_error(wants_json, ErrorDetail {
+                code: "invalid_utf8",
+                flag: "",
+                message: "invalid UTF-8 at byte $at",
+                hint: "",
+            })
+            1
+        },
+        u => cli.report(u),
+    }
+}

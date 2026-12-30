@@ -1,0 +1,267 @@
+namespace wplog
+
+/// Metadata for a discovered WordPress log file.
+@derive(std.Json)
+pub struct DiscoveredLog {
+    pub name: str
+    pub path: str
+    pub source: str
+    pub bytes: u64
+    pub entries: u64
+    pub errors: u64
+}
+
+/// JSON envelope for `wplog list --json`.
+@derive(std.Json)
+pub struct DiscoveryReport {
+    pub total_found: u64
+    pub returned: u64
+    pub logs: Vec<DiscoveredLog>
+}
+
+/// Extract the filename from a slash-separated path.
+pub fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn add_if_exists(path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        if !out.contains(path) {
+            out.push(path.clone())
+        }
+    }
+}
+
+priv fn scan_log_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let items = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for item in items {
+        if item.name.ends_with(".log") {
+            names.push(item.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(dir, name)
+        if !out.contains(full) {
+            out.push(move full)
+        }
+    }
+}
+
+/// Discover standard WordPress (`debug.log`) and `wc-logs/*.log` files under `root`.
+pub fn discover_local(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    if root.ends_with(".log") {
+        add_if_exists(root, mut found)
+        return found
+    }
+    add_if_exists(std.path.join(root, "debug.log"), mut found)
+    add_if_exists(std.path.join(root, "wp-content/debug.log"), mut found)
+    scan_log_dir(std.path.join(root, "wp-content/uploads/wc-logs"), mut found)
+    scan_log_dir(std.path.join(root, "uploads/wc-logs"), mut found)
+    scan_log_dir(std.path.join(root, "wc-logs"), mut found)
+    found
+}
+
+/// Filter candidate log file paths by a case-insensitive `-s/--source` substring
+/// against the filename or short log name (e.g. `debug`, `fatal-errors`).
+pub fn filter_paths_by_source(paths: Vec<str>, source_query: str) -> Vec<str> {
+    let q = source_query.trim()
+    if q.is_empty() {
+        return paths.clone()
+    }
+    let needle = std.text.ascii_lower_str(q)
+    let out: Vec<str> = []
+    for p in paths {
+        let base = basename(p)
+        let short = short_log_name(base)
+        if std.text.ascii_lower_str(base).contains(needle) ||
+            std.text.ascii_lower_str(short).contains(needle) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// List WordPress log files inside a running Docker container, newest first.
+pub fn docker_list_logs(container: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("docker")
+    cmd.args = [
+        "exec",
+        container.clone(),
+        "sh",
+        "-c",
+        "ls -1t /var/www/html/wp-content/debug.log /var/www/html/wp-content/uploads/wc-logs/*.log 2>/dev/null || true",
+    ]
+    let out = std.sys.Process.run(cmd)?
+    let paths: Vec<str> = []
+    for line in out.stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            paths.push(trimmed)
+        }
+    }
+    paths
+}
+
+/// Read a log file from inside a running Docker container.
+pub fn docker_read_log(container: str, path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("docker")
+    cmd.args = ["exec", container.clone(), "cat", path.clone()]
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+/// Summarize a parsed log file for `wplog list` output.
+pub fn summarize_log(path: str, source: str, content: str) -> DiscoveredLog {
+    let base = basename(path)
+    let entries = parse_log(content, base)
+    let errors: u64 = 0
+    for e in entries {
+        let lvl = parse_level(e.level)
+        if lvl.rank() >= LogLevel.Error.rank() {
+            errors += 1
+        }
+    }
+    DiscoveredLog {
+        name: short_log_display(base),
+        path: path.clone(),
+        source: source.clone(),
+        bytes: content.len(),
+        entries: entries.len(),
+        errors: errors,
+    }
+}
+
+/// Format discovered logs as an aligned human table (with `stderr` context/hints) or JSON.
+pub fn format_discovery(
+    logs: Vec<DiscoveredLog>,
+    total_found: u64,
+    source_label: str,
+    target_hint: str,
+    style: RenderStyle,
+) -> RenderedOutput {
+    let returned = logs.len()
+    if style.as_json {
+        let out = std.json.encode(DiscoveryReport {
+            total_found: total_found,
+            returned: returned,
+            logs: logs.clone(),
+        })
+        out.push("\n")
+        return RenderedOutput { header_err: "", stdout: out, footer_err: "" }
+    }
+
+    let use_color = style.use_color
+
+    let dim = if use_color { "\x1b[90m" } else { "" }
+    let reset = if use_color { "\x1b[0m" } else { "" }
+    let red = if use_color { "\x1b[1;31m" } else { "" }
+    let yellow = if use_color { "\x1b[33m" } else { "" }
+
+    if logs.is_empty() {
+        let msg = "${yellow}No WordPress log files found$reset ($source_label).\n${dim}Try: wplog list --docker <container>  or  wplog list /path/to/wp-content$reset\n"
+        return RenderedOutput { header_err: "", stdout: "", footer_err: msg }
+    }
+
+    let header_err = "${dim}Source: $source_label (showing $returned of $total_found newest)$reset\n\n"
+
+    // Compute aligned column widths.
+    let name_w: u64 = 3
+    let size_w: u64 = 4
+    let ent_w: u64 = 7
+    let err_w: u64 = 6
+
+    let names: Vec<str> = []
+    let sizes: Vec<str> = []
+    let ents: Vec<str> = []
+    let errs: Vec<str> = []
+
+    for item in logs {
+        let nm = truncate_ascii(item.name, 26)
+        let sz = format_bytes_human(item.bytes)
+        let en = format_count_commas(item.entries)
+        let er = format_count_commas(item.errors)
+        if nm.ends_with("…") {
+            if 26 > name_w { name_w = 26 }
+        } else if nm.len() > name_w {
+            name_w = nm.len()
+        }
+        if sz.len() > size_w { size_w = sz.len() }
+        if en.len() > ent_w { ent_w = en.len() }
+        if er.len() > err_w { err_w = er.len() }
+        names.push(move nm)
+        sizes.push(move sz)
+        ents.push(move en)
+        errs.push(move er)
+    }
+
+    let out = ""
+    let h_log = pad_right("LOG", name_w)
+    let h_size = pad_left("SIZE", size_w)
+    let h_ent = pad_left("ENTRIES", ent_w)
+    let h_err = pad_left("ERRORS", err_w)
+    out.push("$dim$h_log  $h_size  $h_ent  $h_err  PATH$reset\n")
+
+    for i in 0..logs.len() {
+        let col_name = pad_right(names[i], name_w)
+        let col_size = pad_left(sizes[i], size_w)
+        let col_ent = pad_left(ents[i], ent_w)
+        let col_err = pad_left(errs[i], err_w)
+        let err_styled = if logs[i].errors > 0 {
+            "$red$col_err$reset"
+        } else {
+            "$dim$col_err$reset"
+        }
+        let path_short = truncate_ascii(logs[i].path, 68)
+        out.push("$col_name  $col_size  $col_ent  $err_styled  $dim$path_short$reset\n")
+    }
+
+    let next = if target_hint.is_empty() {
+        "wplog logs -l error --dedup --compact --app-only"
+    } else {
+        "wplog logs $target_hint -l error --dedup --compact --app-only"
+    }
+    let footer_err = "\n${dim}Next: $next$reset\n"
+
+    RenderedOutput { header_err: header_err, stdout: out, footer_err: footer_err }
+}
+
+/// Dense, machine-readable cheat sheet printed by `wplog guide`.
+pub fn agent_help_text() -> str {
+    """
+wplog — WordPress log browser for AI agents
+
+COMMANDS
+  wplog list   [PATH...] [--docker NAME] [-s SRC] [-n N] [--json]
+  wplog logs   [FILE...] [--docker NAME] [-s SRC] [-l LEVEL] [-g TEXT] [--since WIN] [-C N] [-n N] [-f] [--dedup] [--compact] [--app-only] [--max-bytes N] [--json]
+  wplog stats  [FILE...] [--docker NAME] [-s SRC] [--since WIN] [-l LEVEL] [-g TEXT] [--json]
+  wplog guide
+
+RECIPES
+  Discover newest Docker logs:     wplog list --docker <container> --json
+  Filter to one log source:        wplog logs -s fatal-errors -l error --compact --json
+  Live-follow new entries:         wplog logs -s debug -l warning -f
+  Last 5m errors, compact JSON:    wplog logs --since 5m -l error --dedup --compact --app-only --max-bytes 12000 --json
+  Severity summary as JSON:        wplog stats --json
+
+CONFIG PRECEDENCE (highest -> lowest)
+  1. --docker flag   2. WPLOG_DOCKER env   3. .wplog.json (project)   4. ~/.config/wplog/config.json (XDG)
+  Example config: {"docker":"my_wp_container"}
+  NO_COLOR disables ANSI colors (also auto-disabled off-TTY)
+
+STREAMS & JSON CONTRACTS
+  stdout: pure data only (entries, table, or JSON)   stderr: source context, hints, and human errors
+  Success (--json): {"summary":{"sources":[...],"total":N,"matched":N,"returned":N,"deduplicated":bool,"truncated":bool,"next":"...","by_level":[...]},"entries":[...]}
+  Error   (--json): {"error":{"code":"...","flag":"...","message":"...","hint":"..."}}
+
+EXIT CODES
+  0 = success   1 = I/O, UTF-8, or docker error   2 = invalid flag or CLI usage
+"""
+}
