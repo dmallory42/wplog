@@ -279,6 +279,34 @@ pub fn docker_read_log_from_offset(container: str, path: str, offset: u64) -> Of
     }
 }
 
+/// Summarize a local log file in O(1) memory by streaming chunks and counting headers/errors.
+pub fn summarize_local_log(path: str) -> DiscoveredLog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let base = basename(path)
+    let entries: u64 = 0
+    let errors: u64 = 0
+    let saw_any = false
+    let bytes = stream_file_lines(path, |line| {
+        if peek_header_level(line) is .Some(lvl) {
+            saw_any = true
+            entries += 1
+            if lvl.rank() >= LogLevel.Error.rank() {
+                errors += 1
+            }
+        } else if !saw_any && !line.trim().is_empty() {
+            saw_any = true
+            entries += 1
+        }
+    })?
+    DiscoveredLog {
+        name: short_log_display(base),
+        path: path.clone(),
+        source: "local",
+        bytes: bytes,
+        entries: entries,
+        errors: errors,
+    }
+}
+
 /// Summarize a parsed log file for `wplog list` output.
 pub fn summarize_log(path: str, source: str, content: str) -> DiscoveredLog {
     let base = basename(path)

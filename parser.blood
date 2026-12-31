@@ -95,13 +95,7 @@ pub struct LogEntry {
     pub last_seen: str = ""
 }
 
-priv struct ParsedHeader {
-    timestamp: str
-    epoch_secs: i64
-    level: LogLevel
-    source: str
-    message: str
-}
+// ParsedHeader is defined below as public for streaming consumers.
 
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
@@ -500,6 +494,60 @@ priv fn parse_wc_header(line: str) -> Option<ParsedHeader> {
     })
 }
 
+/// Lightweight header check returning only the detected `LogLevel` without allocating strings
+/// or parsing timestamps. Returns `.None` for continuation / non-header lines.
+pub fn peek_header_level(line: str) -> Option<LogLevel> {
+    if line.starts_with("[") {
+        let close = line.find("]") catch { NotFound => return .None }
+        if close < 18 || !is_ascii_digit(line.byte(1)) {
+            return .None
+        }
+        let ts = line[1..close].trim()
+        if !ts.contains(":") {
+            return .None
+        }
+        let rest = if close + 1 < line.len() {
+            line[close + 1..line.len()].trim()
+        } else {
+            ""
+        }
+        return .Some(detect_wp_level(rest))
+    }
+    if line.len() >= 26 &&
+        is_ascii_digit(line.byte(0)) &&
+        is_ascii_digit(line.byte(1)) &&
+        is_ascii_digit(line.byte(2)) &&
+        is_ascii_digit(line.byte(3)) &&
+        line.byte(4) == '-' &&
+        line.byte(7) == '-' &&
+        line.byte(10) == 'T' {
+        let sp1 = line.find(" ") catch { NotFound => return .None }
+        let after_ts = line[sp1 + 1..line.len()]
+        let sp2 = after_ts.find(" ") catch { NotFound => after_ts.len() }
+        let lvl = parse_level(after_ts[0..sp2])
+        if lvl is .Unknown {
+            return .None
+        }
+        return .Some(lvl)
+    }
+    .None
+}
+
+/// Parse a single header line into its structured fields.
+pub fn parse_log_header(line: str) -> Option<ParsedHeader> {
+    parse_header(line)
+}
+
+/// Parsed header fields exposed for streaming consumers.
+pub struct ParsedHeader {
+    pub timestamp: str
+    pub epoch_secs: i64
+    pub level: LogLevel
+    pub source: str
+    pub message: str
+}
+
+/// Parse a header line (WordPress `debug.log` or PSR-3 `wc-logs`).
 priv fn parse_header(line: str) -> Option<ParsedHeader> {
     if parse_wp_header(line) is .Some(h) {
         return .Some(h)
@@ -507,6 +555,82 @@ priv fn parse_header(line: str) -> Option<ParsedHeader> {
     parse_wc_header(line)
 }
 
+const STREAM_CHUNK_BYTES: u64 = 524_288
+
+priv fn stream_fd_lines(
+    fd: std.os.Fd,
+    on_line: |view str| -> (),
+) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    buf.grow(STREAM_CHUNK_BYTES + 4096)
+    let offset: u64 = 0
+
+    loop {
+        let n = std.sys.Fs.read_at(fd, offset, STREAM_CHUNK_BYTES, mut buf)?
+        if n == 0 {
+            break
+        }
+        offset += n
+        let blen = buf.len()
+        let last_nl: u64 = blen
+        let k = blen
+        loop {
+            if k == 0 {
+                break
+            }
+            k -= 1
+            if buf.byte(k) == '\n' {
+                last_nl = k
+                break
+            }
+        }
+        if last_nl < blen {
+            let slice_bytes = std.bytes.Bytes.new()
+            slice_bytes.push_bytes(buf.view_of()[0..last_nl])
+            let chunk_str = slice_bytes.into_str()?
+            buf.consume(last_nl + 1)
+            let clen = chunk_str.len()
+            let pos: u64 = 0
+            loop {
+                let nl = chunk_str.find_from("\n", pos) catch { NotFound => clen }
+                let end = if nl > pos && chunk_str.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+                on_line(chunk_str[pos..end])
+                if nl >= clen {
+                    break
+                }
+                pos = nl + 1
+            }
+        }
+    }
+    if !buf.is_empty() {
+        let tail_str = buf.into_str()?
+        let end = if tail_str.ends_with("\r") { tail_str.len() - 1 } else { tail_str.len() }
+        on_line(tail_str[0..end])
+    }
+}
+
+/// Stream a local file in 512 KB chunks, invoking `on_line` for each line (with `\r\n` stripped)
+/// without loading the entire file into memory. Returns the file's total byte size.
+pub fn stream_file_lines(
+    path: str,
+    on_line: |view str| -> (),
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let total_bytes = std.sys.Fs.size(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    stream_fd_lines(fd, on_line) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    total_bytes
+}
 /// Parse raw log text into grouped multi-line `LogEntry` records.
 pub fn parse_log(content: str, file_label: str) -> Vec<LogEntry> {
     let entries: Vec<LogEntry> = []

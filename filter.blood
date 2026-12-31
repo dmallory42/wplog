@@ -48,6 +48,7 @@ pub struct FilterResult {
     pub truncated: bool
     pub grep: str
     pub entries: Vec<LogEntry>
+    pub by_level: Vec<LevelCount> = []
 }
 
 /// Summary count for a single severity level.
@@ -377,20 +378,416 @@ pub fn filter_entries(entries: Vec<LogEntry>, sources: Vec<str>, f: Filter) -> F
     }
 }
 
+priv fn level_counts_from_map(counts: Map<str, u64>) -> Vec<LevelCount> {
+    let order = ["CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG", "UNKNOWN"]
+    let out: Vec<LevelCount> = []
+    for lvl in order {
+        if counts.lookup(lvl) is .Some(n) && n > 0 {
+            out.push(LevelCount { level: lvl.clone(), count: n })
+        }
+    }
+    out
+}
+
 priv fn compute_level_counts(entries: Vec<LogEntry>) -> Vec<LevelCount> {
     let counts: Map<str, u64> = Map.new()
     for entry in entries {
         let cur = counts.lookup(entry.level) ?? 0
         counts.insert(entry.level.clone(), cur + entry.count)
     }
-    let order = ["CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG", "UNKNOWN"]
-    let out: Vec<LevelCount> = []
-    for lvl in order {
-        if counts.lookup(lvl) is .Some(n) {
-            out.push(LevelCount { level: lvl.clone(), count: n })
+    level_counts_from_map(counts)
+}
+
+priv fn effective_level_counts(res: FilterResult) -> Vec<LevelCount> {
+    if !res.by_level.is_empty() {
+        res.by_level.clone()
+    } else {
+        compute_level_counts(res.entries)
+    }
+}
+
+priv fn estimate_entry_json_bytes(e: LogEntry) -> u64 {
+    let est: u64 = 128 + e.timestamp.len() + e.message.len() + e.file.len()
+    for b in e.body {
+        est += b.len() + 4
+    }
+    est
+}
+
+priv fn build_lower_list(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !item.is_empty() {
+            out.push(std.text.ascii_lower_str(item))
         }
     }
     out
+}
+
+priv fn entry_matches_text_lower(entry: LogEntry, lower_grep: str, lower_excludes: Vec<str>) -> bool {
+    if !lower_grep.is_empty() && !entry_contains_ci(entry, lower_grep) {
+        return false
+    }
+    for ex in lower_excludes {
+        if entry_contains_ci(entry, ex) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct CurrentEntryBuf {
+    has_current: bool
+    skip_current: bool
+    ts: str
+    epoch: i64
+    level: LogLevel
+    source: str
+    msg: str
+    body: Vec<str>
+}
+
+priv fn new_current_buf() -> CurrentEntryBuf {
+    CurrentEntryBuf {
+        has_current: false,
+        skip_current: false,
+        ts: "",
+        epoch: 0,
+        level: LogLevel.Unknown,
+        source: "",
+        msg: "",
+        body: [],
+    }
+}
+
+priv fn flush_stats_buf(
+    mut cur: CurrentEntryBuf,
+    lower_grep: str,
+    lower_excludes: Vec<str>,
+    mut total: u64,
+    mut matched: u64,
+    mut level_map: Map<str, u64>,
+) {
+    if !cur.has_current {
+        return
+    }
+    total += 1
+    if !cur.skip_current {
+        let entry = LogEntry {
+            timestamp: cur.ts.clone(),
+            epoch_secs: cur.epoch,
+            level: cur.level.label(),
+            source: cur.source.clone(),
+            file: "",
+            message: cur.msg.clone(),
+            body: std.mem.take(mut cur.body),
+            count: 1,
+            first_seen: "",
+            last_seen: "",
+        }
+        if entry_matches_text_lower(entry, lower_grep, lower_excludes) {
+            matched += 1
+            let n = level_map.lookup(entry.level) ?? 0
+            level_map.insert(entry.level.clone(), n + 1)
+        }
+    }
+}
+
+/// Stream local log file(s) in 512 KB chunks for `wplog stats`, using O(1) memory.
+pub fn stream_stats_files(
+    paths: Vec<str>,
+    sources: Vec<str>,
+    f: Filter,
+) -> FilterResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let total: u64 = 0
+    let matched: u64 = 0
+    let level_map: Map<str, u64> = Map.new()
+    let fast_header_only = f.grep.is_empty() && f.exclude.is_empty() && f.since_secs == 0
+    let min_rank = f.min_level.rank()
+    let lower_grep = std.text.ascii_lower_str(f.grep)
+    let lower_excludes = build_lower_list(f.exclude)
+
+    for p in paths {
+        if fast_header_only {
+            let saw_any = false
+            let _ = stream_file_lines(p, |line| {
+                if peek_header_level(line) is .Some(lvl) {
+                    saw_any = true
+                    total += 1
+                    if min_rank == 0 || lvl.rank() >= min_rank {
+                        matched += 1
+                        let lbl = lvl.label()
+                        let n = level_map.lookup(lbl) ?? 0
+                        level_map.insert(move lbl, n + 1)
+                    }
+                } else if !saw_any && !line.trim().is_empty() {
+                    saw_any = true
+                    total += 1
+                    if min_rank == 0 {
+                        matched += 1
+                        let n = level_map.lookup("UNKNOWN") ?? 0
+                        level_map.insert("UNKNOWN", n + 1)
+                    }
+                }
+            })?
+            continue
+        }
+
+        let cur = new_current_buf()
+        let _ = stream_file_lines(p, |line| {
+            if parse_log_header(line) is .Some(hdr) {
+                flush_stats_buf(mut cur, lower_grep, lower_excludes, mut total, mut matched, mut level_map)
+                cur.has_current = true
+                let fails_level = min_rank > 0 && hdr.level.rank() < min_rank
+                let fails_since = f.since_secs > 0 && hdr.epoch_secs > 0 && hdr.epoch_secs < f.since_secs
+                cur.skip_current = fails_level || fails_since
+                if !cur.skip_current {
+                    cur.ts = hdr.timestamp
+                    cur.epoch = hdr.epoch_secs
+                    cur.level = hdr.level
+                    cur.source = hdr.source
+                    cur.msg = hdr.message
+                    cur.body = []
+                }
+            } else if cur.has_current {
+                if !cur.skip_current && !line.trim().is_empty() {
+                    cur.body.push(line.to_owned())
+                }
+            } else if !line.trim().is_empty() {
+                cur.has_current = true
+                cur.skip_current = min_rank > 0
+                if !cur.skip_current {
+                    cur.ts = ""
+                    cur.epoch = 0
+                    cur.level = .Unknown
+                    cur.source = "raw"
+                    cur.msg = line.to_owned()
+                    cur.body = []
+                }
+            }
+        })?
+        flush_stats_buf(mut cur, lower_grep, lower_excludes, mut total, mut matched, mut level_map)
+    }
+
+    FilterResult {
+        sources: sources.clone(),
+        total: total,
+        matched: matched,
+        deduplicated: false,
+        app_only: false,
+        compact: false,
+        truncated: false,
+        grep: f.grep.clone(),
+        entries: [],
+        by_level: level_counts_from_map(level_map),
+    }
+}
+
+priv struct StreamFilterAcc {
+    total: u64
+    matched: u64
+    level_map: Map<str, u64>
+    kept: Vec<LogEntry>
+    dedup_index: Map<str, u64>
+    kept_bytes_est: u64
+    truncated: bool
+}
+
+priv fn flush_filter_buf(
+    mut cur: CurrentEntryBuf,
+    file_label: str,
+    f: Filter,
+    lower_grep: str,
+    lower_excludes: Vec<str>,
+    single_file: bool,
+    max_bytes: u64,
+    mut acc: StreamFilterAcc,
+) {
+    if !cur.has_current {
+        return
+    }
+    acc.total += 1
+    if cur.skip_current {
+        return
+    }
+    let item = LogEntry {
+        timestamp: cur.ts.clone(),
+        epoch_secs: cur.epoch,
+        level: cur.level.label(),
+        source: cur.source.clone(),
+        file: file_label.clone(),
+        message: cur.msg.clone(),
+        body: std.mem.take(mut cur.body),
+        count: 1,
+        first_seen: "",
+        last_seen: "",
+    }
+    if !entry_matches_text_lower(item, lower_grep, lower_excludes) {
+        return
+    }
+    acc.matched += 1
+    let cur_lvl = acc.level_map.lookup(item.level) ?? 0
+    acc.level_map.insert(item.level.clone(), cur_lvl + 1)
+
+    if f.compact {
+        item.message = strip_inline_context(item.message)
+        if item.body.len() > 0 {
+            item.body = strip_body_context(item.body)
+        }
+    }
+    if f.app_only && item.body.len() > 0 {
+        item.body = trim_app_frames(item.body)
+    }
+    if f.max_entry_bytes > 0 {
+        truncate_entry_bytes(mut item, f.max_entry_bytes)
+    }
+
+    if f.dedup {
+        let norm = normalize_for_dedup(item.message)
+        let key = "${item.level}\n$norm"
+        if acc.dedup_index.lookup(key) is .Some(existing_idx) {
+            let existing = acc.kept[existing_idx].clone()
+            existing.count += item.count
+            if existing.first_seen.is_empty() {
+                existing.first_seen = existing.timestamp.clone()
+            }
+            if !item.timestamp.is_empty() {
+                existing.last_seen = item.timestamp.clone()
+            }
+            acc.kept[existing_idx] = move existing
+        } else {
+            let next_idx = acc.kept.len()
+            acc.dedup_index.insert(move key, next_idx)
+            acc.kept.push(move item)
+        }
+        return
+    }
+
+    let est = estimate_entry_json_bytes(item)
+    acc.kept.push(move item)
+    acc.kept_bytes_est += est
+
+    // Bound memory on single-file streams when tail limit or max_bytes is set.
+    if single_file && f.limit > 0 && acc.kept.len() >= f.limit * 2 + 64 {
+        let drop_n = acc.kept.len() - f.limit
+        acc.kept = acc.kept.slice(drop_n, acc.kept.len())
+        acc.truncated = true
+    } else if single_file && f.limit == 0 && max_bytes > 0 && acc.kept_bytes_est > max_bytes * 4 && acc.kept.len() > 64 {
+        let target_budget = max_bytes * 2
+        let sum: u64 = 0
+        let i = acc.kept.len()
+        let keep_from: u64 = 0
+        loop {
+            if i == 0 {
+                break
+            }
+            i -= 1
+            sum += estimate_entry_json_bytes(acc.kept[i])
+            if sum >= target_budget {
+                keep_from = i
+                break
+            }
+        }
+        if keep_from > 0 {
+            acc.kept = acc.kept.slice(keep_from, acc.kept.len())
+            acc.kept_bytes_est = sum
+            acc.truncated = true
+        }
+    }
+}
+
+/// Stream local log file(s) in 512 KB chunks for `wplog logs` (when `context == 0`),
+/// filtering, deduplicating, and bounding memory on the fly.
+pub fn stream_filter_files(
+    paths: Vec<str>,
+    labels: Vec<str>,
+    sources: Vec<str>,
+    f: Filter,
+    max_bytes: u64,
+) -> FilterResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let acc = StreamFilterAcc {
+        total: 0,
+        matched: 0,
+        level_map: Map.new(),
+        kept: [],
+        dedup_index: Map.new(),
+        kept_bytes_est: 0,
+        truncated: false,
+    }
+
+    let single_file = paths.len() == 1
+    let min_rank = f.min_level.rank()
+    let lower_grep = std.text.ascii_lower_str(f.grep)
+    let lower_excludes = build_lower_list(f.exclude)
+
+    for idx in 0..paths.len() {
+        let p = paths[idx]
+        let file_label = labels[idx]
+        let cur = new_current_buf()
+
+        let _ = stream_file_lines(p, |line| {
+            if peek_header_level(line) is .Some(peek_lvl) {
+                flush_filter_buf(mut cur, file_label, f, lower_grep, lower_excludes, single_file, max_bytes, mut acc)
+                cur.has_current = true
+                if min_rank > 0 && peek_lvl.rank() < min_rank {
+                    cur.skip_current = true
+                    return
+                }
+                if parse_log_header(line) is .Some(hdr) {
+                    let fails_since = f.since_secs > 0 && hdr.epoch_secs > 0 && hdr.epoch_secs < f.since_secs
+                    cur.skip_current = fails_since
+                    if !cur.skip_current {
+                        cur.ts = hdr.timestamp
+                        cur.epoch = hdr.epoch_secs
+                        cur.level = hdr.level
+                        cur.source = hdr.source
+                        cur.msg = hdr.message
+                        cur.body = []
+                    }
+                } else {
+                    cur.skip_current = true
+                }
+            } else if cur.has_current {
+                if !cur.skip_current && !line.trim().is_empty() {
+                    cur.body.push(line.to_owned())
+                }
+            } else if !line.trim().is_empty() {
+                cur.has_current = true
+                cur.skip_current = min_rank > 0
+                if !cur.skip_current {
+                    cur.ts = ""
+                    cur.epoch = 0
+                    cur.level = .Unknown
+                    cur.source = "raw"
+                    cur.msg = line.to_owned()
+                    cur.body = []
+                }
+            }
+        })?
+        flush_filter_buf(mut cur, file_label, f, lower_grep, lower_excludes, single_file, max_bytes, mut acc)
+    }
+
+    if !single_file {
+        sort_chronological(mut acc.kept)
+    }
+    if f.limit > 0 && acc.kept.len() > f.limit {
+        let start = acc.kept.len() - f.limit
+        acc.kept = acc.kept.slice(start, acc.kept.len())
+        acc.truncated = true
+    }
+
+    FilterResult {
+        sources: sources.clone(),
+        total: acc.total,
+        matched: acc.matched,
+        deduplicated: f.dedup,
+        app_only: f.app_only,
+        compact: f.compact,
+        truncated: acc.truncated,
+        grep: f.grep.clone(),
+        entries: acc.kept,
+        by_level: level_counts_from_map(acc.level_map),
+    }
 }
 
 /// Build a concrete copy-pasteable next command to narrow truncated results.
@@ -418,10 +815,33 @@ pub fn build_next_command(res: FilterResult, target_hint: str, as_json: bool) ->
 /// Format a structured JSON envelope (`AgentReport`), enforcing `max_bytes` cleanly without
 /// ever emitting invalid/truncated JSON.
 pub fn format_json_report(res: FilterResult, target_hint: str, max_bytes: u64) -> str {
-    let by_level = compute_level_counts(res.entries)
+    let by_level = effective_level_counts(res)
 
     let kept = res.entries.clone()
     let truncated = res.truncated
+
+    // Pre-slice from the tail before JSON serialization when `max_bytes` is active so we never
+    // encode hundreds of thousands of entries only to discard them.
+    if max_bytes > 0 && kept.len() > 16 {
+        let est_sum: u64 = 0
+        let i = kept.len()
+        let keep_from: u64 = 0
+        loop {
+            if i == 0 {
+                break
+            }
+            i -= 1
+            est_sum += estimate_entry_json_bytes(kept[i])
+            if est_sum > max_bytes * 2 {
+                keep_from = i
+                break
+            }
+        }
+        if keep_from > 0 {
+            kept = kept.slice(keep_from, kept.len())
+            truncated = true
+        }
+    }
 
     loop {
         let returned = kept.len()
@@ -805,7 +1225,7 @@ pub fn format_ndjson(entries: Vec<LogEntry>, max_bytes: u64) -> str {
 
 /// Format `wplog stats` as a visual bar chart (human) or structured JSON (`StatsReport`).
 pub fn format_stats(res: FilterResult, style: RenderStyle) -> RenderedOutput {
-    let by_level = compute_level_counts(res.entries)
+    let by_level = effective_level_counts(res)
 
     if style.as_json {
         let out = std.json.encode(StatsReport {

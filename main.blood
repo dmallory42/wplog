@@ -4,7 +4,7 @@ namespace wplog
 @derive(cli.Command)
 @cli.Command(
     name: "wplog",
-    version: "0.6.0",
+    version: "0.7.0",
     after_help: "Examples:\n  wplog list\n  wplog logs -l error --dedup --compact --app-only\n  wplog logs -s debug -l warning -f\n  wplog logs --docker <container> -l error\n  wplog init",
 )
 pub enum Cli {
@@ -159,7 +159,7 @@ pub struct StatsArgs {
 @derive(Copy, cli.Command)
 pub struct GuideArgs {}
 
-const WPLOG_VERSION: str = "0.6.0"
+const WPLOG_VERSION: str = "0.7.0"
 const DEFAULT_LIST_LIMIT: u64 = 15
 const DEFAULT_DOCKER_FILES: u64 = 5
 const DEFAULT_FOLLOW_BACKFILL: u64 = 20
@@ -304,20 +304,39 @@ priv fn read_one_source_from_offset(docker: str, path: str, offset: u64) -> Offs
     if !docker.is_empty() {
         return docker_read_log_from_offset(docker, path, offset)?
     }
-    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
-        if st.len == offset {
-            return OffsetRead { data: "", reset: false }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let sz = std.sys.Fs.size(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    if sz == offset {
+        std.sys.Fs.close_quiet(move fd)
+        return OffsetRead { data: "", reset: false }
+    }
+    let reset = sz < offset
+    let read_from = if reset { 0 } else { offset }
+    let to_read = sz - read_from
+    let buf = std.bytes.Bytes.new()
+    buf.grow(to_read)
+    let read_res = try {
+        let pos = read_from
+        loop {
+            if pos >= sz {
+                break
+            }
+            let n = std.sys.Fs.read_at(fd, pos, sz - pos, mut buf)?
+            if n == 0 {
+                break
+            }
+            pos += n
         }
     }
-    let content = std.sys.Fs.read_text(path)?
-    if content.len() < offset {
-        OffsetRead { data: content, reset: true }
-    } else if content.len() == offset {
-        OffsetRead { data: "", reset: false }
-    } else {
-        let start = content.floor_char_boundary(offset)
-        OffsetRead { data: content[start..content.len()].clone(), reset: false }
-    }
+    std.sys.Fs.close_quiet(move fd)
+    read_res?
+    let data = buf.into_str()?
+    OffsetRead { data: data, reset: reset }
 }
 
 priv fn load_logs(
@@ -446,8 +465,7 @@ priv fn run_list(args: ListArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
         let take = if all_paths.len() > max_files { max_files } else { all_paths.len() }
         for i in 0..take {
             let p = all_paths[i]
-            let content = std.sys.Fs.read_text(p)?
-            logs.push(summarize_log(p, "local", content))
+            logs.push(summarize_local_log(p)?)
         }
     }
 
@@ -629,12 +647,28 @@ priv fn run_logs(args: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
         return
     }
 
-    let loaded = load_logs(dockers, args.files, args.source, extra_paths)?
-    let res = filter_entries(loaded.entries, loaded.sources, filter)
+    let resolved = resolve_log_paths(dockers, args.files, args.source, extra_paths)?
+    let use_streaming = !resolved.from_stdin && dockers.is_empty() && filter.context == 0
+    let target_hint = resolved.target_hint.clone()
+    let res = if use_streaming {
+        let paths: Vec<str> = []
+        let labels: Vec<str> = []
+        let sources: Vec<str> = []
+        let multi = resolved.targets.len() > 1
+        for t in resolved.targets {
+            paths.push(t.path.clone())
+            sources.push(t.label.clone())
+            labels.push(if multi { t.label.clone() } else { "" })
+        }
+        stream_filter_files(paths, labels, sources, filter, args.max_bytes)?
+    } else {
+        let loaded = load_logs(dockers, args.files, args.source, extra_paths)?
+        filter_entries(loaded.entries, loaded.sources, filter)
+    }
 
     match fmt {
         .Json => {
-            std.sys.Stdio.write_out(format_json_report(res, loaded.target_hint, args.max_bytes))?
+            std.sys.Stdio.write_out(format_json_report(res, target_hint, args.max_bytes))?
         },
         .Ndjson => {
             std.sys.Stdio.write_out(format_ndjson(res.entries, args.max_bytes))?
@@ -644,7 +678,7 @@ priv fn run_logs(args: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
                 use_color: should_use_color(args.no_color),
                 pretty_json: args.pretty_json,
                 max_bytes: args.max_bytes,
-                target_hint: loaded.target_hint,
+                target_hint: target_hint,
                 filter_desc: describe_filters(args),
             })
             write_rendered(rendered)?
@@ -660,9 +694,7 @@ priv fn run_stats(args: StatsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.F
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
     let since_secs = parse_since_cutoff(args.since, now_secs)?
 
-    let loaded = load_logs(dockers, args.files, args.source, extra_paths)?
-
-    let res = filter_entries(loaded.entries, loaded.sources, Filter {
+    let filter = Filter {
         min_level: min_level,
         grep: args.grep.clone(),
         exclude: args.exclude.clone(),
@@ -673,7 +705,21 @@ priv fn run_stats(args: StatsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.F
         app_only: false,
         compact: false,
         max_entry_bytes: 0,
-    })
+    }
+
+    let resolved = resolve_log_paths(dockers, args.files, args.source, extra_paths)?
+    let res = if !resolved.from_stdin && dockers.is_empty() {
+        let paths: Vec<str> = []
+        let sources: Vec<str> = []
+        for t in resolved.targets {
+            paths.push(t.path.clone())
+            sources.push(t.label.clone())
+        }
+        stream_stats_files(paths, sources, filter)?
+    } else {
+        let loaded = load_logs(dockers, args.files, args.source, extra_paths)?
+        filter_entries(loaded.entries, loaded.sources, filter)
+    }
 
     let rendered = format_stats(res, RenderStyle {
         use_color: should_use_color(args.no_color),

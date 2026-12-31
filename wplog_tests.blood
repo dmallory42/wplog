@@ -451,7 +451,7 @@ test "docker list/log cap pins debug.log when no source filter is active" {
 
 test "root help renders grouped sections with live target and WordPress brand styling" {
     let plain = format_root_help(WPLOG_VERSION, "docker:wp_local (from .wplog.json)", false)
-    assert plain.contains("┃ wplog v0.6.0")
+    assert plain.contains("┃ wplog v0.7.0")
     assert plain.contains("Target: docker:wp_local (from .wplog.json)")
     assert plain.contains("COMMANDS")
     assert plain.contains("SETUP")
@@ -472,5 +472,53 @@ test "root help renders grouped sections with live target and WordPress brand st
         std.sys.Fs.make_dir_all("/work/site")?
         std.sys.Fs.write("/work/site/.wplog.json", std.bytes.of_str("{\"docker\":\"wp_dev\"}"))?
         assert describe_live_target() == "docker:wp_dev (from .wplog.json)"
+    }
+}
+
+test "streaming list, stats, and logs match in-memory results and bound tail memory" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let log_text = ""
+        for i in 0..120 {
+            log_text.push("[30-Dec-2026 09:32:41 UTC] PHP Notice: Noise #$i\n")
+            log_text.push("[30-Dec-2026 09:32:42 UTC] PHP Fatal error: Uncaught Error #$i\nStack trace:\n#0 /var/www/html/wp-includes/plugin.php(517): do_action()\n#1 /var/www/html/wp-content/plugins/my-plugin/app.php(10): run()\n")
+        }
+        std.sys.Fs.write("/big.log", std.bytes.of_str(log_text))?
+
+        let summary = summarize_local_log("/big.log")?
+        assert summary.entries == 240
+        assert summary.errors == 120
+        assert summary.bytes == log_text.len()
+
+        let stats = stream_stats_files(["/big.log"], ["big.log"], Filter {
+            min_level: .Error,
+            grep: "",
+            since_secs: 0,
+            context: 0,
+            limit: 0,
+            dedup: false,
+            app_only: false,
+            compact: false,
+        })?
+        assert stats.total == 240
+        assert stats.matched == 120
+        assert stats.by_level.len() == 1
+        assert stats.by_level[0].count == 120
+
+        let tailed = stream_filter_files(["/big.log"], [""], ["big.log"], Filter {
+            min_level: .Error,
+            grep: "",
+            since_secs: 0,
+            context: 0,
+            limit: 5,
+            dedup: false,
+            app_only: true,
+            compact: false,
+        }, 0)?
+        assert tailed.total == 240
+        assert tailed.matched == 120
+        assert tailed.truncated
+        assert tailed.entries.len() == 5
+        assert tailed.entries[4].message.contains("#119")
+        assert tailed.entries[4].body[1] == "… (1 WP core frame omitted)"
     }
 }
