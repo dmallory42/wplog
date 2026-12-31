@@ -352,9 +352,11 @@ test "exclude filter, max_entry_bytes, and WP-CLI frame collapsing" {
 [30-Dec-2026 09:32:41 UTC] PHP Fatal error: Uncaught Error: Boom in phar:///usr/local/bin/wp/vendor/wp-cli/eval-command/src/Eval_Command.php:22
 Stack trace:
 #0 phar:///usr/local/bin/wp/vendor/wp-cli/wp-cli/php/WP_CLI/Runner.php(493): eval()
-#1 /usr/local/bin/wp(4): include('phar:///usr/loc...')
-#2 /var/www/html/wp-content/plugins/my-plugin/includes/class-app.php(12): My_App::run()
-#3 {main}
+#1 [internal function]: Eval_Command->__invoke(Array, Array)
+#2 [internal function]: WP_CLI\\Dispatcher\\CommandFactory::{closure}(Array, Array)
+#3 /usr/local/bin/wp(4): include('phar:///usr/loc...')
+#4 /var/www/html/wp-content/plugins/my-plugin/includes/class-app.php(12): My_App::run()
+#5 {main}
 [30-Dec-2026 09:32:42 UTC] PHP Warning: Heartbeat poll tick
 [30-Dec-2026 09:32:43 UTC] WordPress database error Duplicate entry for query INSERT INTO wp_options VALUES ('a','b','c','d','e','f','g')
 """
@@ -376,9 +378,9 @@ Stack trace:
     assert res.entries[0].message.contains("… [truncated]")
     assert res.entries[1].message.contains("… [truncated]")
 
-    // Verify WP-CLI frames collapse under trim_app_frames directly.
+    // Verify WP-CLI frames (including internal function frames) collapse under trim_app_frames directly.
     let trimmed = trim_app_frames(entries[0].body)
-    assert trimmed[1] == "… (2 WP core frames omitted)"
+    assert trimmed[1] == "… (4 WP core frames omitted)"
     assert trimmed[2].contains("my-plugin")
     assert trimmed[3] == "… (1 WP core frame omitted)"
 }
@@ -445,4 +447,30 @@ test "docker list/log cap pins debug.log when no source filter is active" {
     assert picked.len() == 2
     assert picked[0].ends_with("a.log")
     assert picked[1].ends_with("debug.log")
+}
+
+test "root help renders grouped sections with live target and WordPress brand styling" {
+    let plain = format_root_help(WPLOG_VERSION, "docker:wp_local (from .wplog.json)", false)
+    assert plain.contains("┃ wplog v0.6.0")
+    assert plain.contains("Target: docker:wp_local (from .wplog.json)")
+    assert plain.contains("COMMANDS")
+    assert plain.contains("SETUP")
+    assert plain.contains("EXAMPLES")
+    assert !plain.contains("\x1b[")
+
+    let styled = format_root_help(WPLOG_VERSION, "./ (2 local logs found)", true)
+    assert styled.contains("\x1b[1;38;2;53;130;196mCOMMANDS\x1b[0m")
+    assert is_root_help_invocation([])
+    assert is_root_help_invocation(["--help"])
+    assert is_root_help_invocation(["-h"])
+    assert is_root_help_invocation(["--help", "--no-color"])
+    assert !is_root_help_invocation(["logs", "--help"])
+
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("PWD", "/work/site")
+        std.sys.Fs.make_dir_all("/work/site")?
+        std.sys.Fs.write("/work/site/.wplog.json", std.bytes.of_str("{\"docker\":\"wp_dev\"}"))?
+        assert describe_live_target() == "docker:wp_dev (from .wplog.json)"
+    }
 }

@@ -394,6 +394,53 @@ pub fn format_discovery(
     RenderedOutput { header_err: header_err, stdout: out, footer_err: footer_err }
 }
 
+/// Styled landing/help screen printed for bare `wplog` and `wplog --help`.
+/// Uses WordPress brand blues (Blue 40 `#3582C4` and Blue 30 `#72AEE6`) when colour is enabled.
+pub fn format_root_help(version: str, target_status: str, use_color: bool) -> str {
+    let bold = if use_color { "\x1b[1m" } else { "" }
+    let dim = if use_color { "\x1b[90m" } else { "" }
+    let wp_blue = if use_color { "\x1b[38;2;53;130;196m" } else { "" }
+    let wp_heading = if use_color { "\x1b[1;38;2;53;130;196m" } else { "" }
+    let wp_light = if use_color { "\x1b[38;2;114;174;230m" } else { "" }
+    let reset = if use_color { "\x1b[0m" } else { "" }
+
+    let out = ""
+    out.push("${wp_blue}┃$reset ${bold}wplog$reset ${dim}v$version$reset\n")
+    out.push("${wp_blue}┃$reset WordPress log browser for debug.log and wc-logs/*.log\n")
+    if !target_status.is_empty() {
+        out.push("${wp_blue}┃$reset ${dim}Target: $target_status$reset\n")
+    }
+    out.push("\n")
+
+    out.push("${wp_heading}USAGE$reset\n")
+    out.push("  ${bold}wplog$reset ${wp_light}<command>$reset ${dim}[flags]$reset\n\n")
+
+    out.push("${wp_heading}COMMANDS$reset\n")
+    out.push("  ${wp_light}list$reset    List log files with sizes and errors   ${dim}(-s, -n, --docker, --json)$reset\n")
+    out.push("  ${wp_light}logs$reset    Browse, filter, and follow entries     ${dim}(-s, -l, -g, -v, --since, -f, --dedup, --compact, --app-only, --json)$reset\n")
+    out.push("  ${wp_light}stats$reset   Entry counts by severity level         ${dim}(-s, -l, -g, -v, --since, --json)$reset\n\n")
+
+    out.push("${wp_heading}SETUP$reset\n")
+    out.push("  ${wp_light}init$reset    Configure default target & skill       ${dim}(--path, --docker, --local, -y)$reset\n")
+    out.push("  ${wp_light}skill$reset   Manage the bundled SKILL.md            ${dim}(install, path, print)$reset\n")
+    out.push("  ${wp_light}guide$reset   Compact reference for agents & scripts\n\n")
+
+    out.push("${wp_heading}EXAMPLES$reset\n")
+    out.push("  ${dim}List local logs$reset        wplog list\n")
+    out.push("  ${dim}Recent errors (clean)$reset  wplog logs -l error --dedup --compact --app-only\n")
+    out.push("  ${dim}Follow warnings live$reset   wplog logs -s debug -l warning -f\n")
+    out.push("  ${dim}From Docker container$reset  wplog logs --docker wordpress -l error --dedup\n")
+    out.push("  ${dim}Bounded agent JSON$reset     wplog logs --since 10m -l error --max-bytes 12000 --json\n\n")
+
+    out.push("${wp_heading}FLAGS$reset\n")
+    out.push("  ${wp_light}-h, --help$reset       Show help for a command\n")
+    out.push("  ${wp_light}-V, --version$reset    Show version\n")
+    out.push("  ${wp_light}--no-color$reset       Disable colour output\n\n")
+
+    out.push("${dim}Run `wplog <command> --help` for full options on any command.$reset\n")
+    out
+}
+
 /// Concise reference printed by `wplog guide`.
 pub fn agent_help_text() -> str {
     """

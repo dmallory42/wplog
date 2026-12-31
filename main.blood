@@ -159,6 +159,7 @@ pub struct StatsArgs {
 @derive(Copy, cli.Command)
 pub struct GuideArgs {}
 
+const WPLOG_VERSION: str = "0.6.0"
 const DEFAULT_LIST_LIMIT: u64 = 15
 const DEFAULT_DOCKER_FILES: u64 = 5
 const DEFAULT_FOLLOW_BACKFILL: u64 = 20
@@ -859,8 +860,79 @@ priv fn emit_error(wants_json: bool, detail: ErrorDetail) needs { std.sys.Stdio 
     }
 }
 
+priv fn is_root_help_invocation(argv: Vec<str>) -> bool {
+    if argv.is_empty() {
+        return true
+    }
+    let has_help = false
+    for a in argv {
+        if a == "-h" || a == "--help" || a == "help" {
+            has_help = true
+        } else if a == "--no-color" {
+            continue
+        } else {
+            return false
+        }
+    }
+    has_help
+}
+
+priv fn argv_has_no_color(argv: Vec<str>) -> bool {
+    for a in argv {
+        if a == "--no-color" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn describe_live_target() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WPLOG_DOCKER") is .Some(d) && !d.trim().is_empty() {
+        return "docker:${d.trim()} (from WPLOG_DOCKER)"
+    }
+    if std.sys.Env.var("WPLOG_PATH") is .Some(p) && !p.trim().is_empty() {
+        return "${p.trim()} (from WPLOG_PATH)"
+    }
+    let start = std.sys.Env.var("PWD") ?? ""
+    let proj_res = try find_project_config(start)
+    if proj_res is .Ok(.Some(proj)) {
+        if !proj.docker.is_empty() {
+            return "docker:${proj.docker} (from .wplog.json)"
+        }
+        if !proj.path.is_empty() {
+            return "${proj.path} (from .wplog.json)"
+        }
+    } else if proj_res is .Err(_) {
+        return "invalid .wplog.json"
+    }
+    let global_docker = resolve_docker_target("") catch { BadArg { .. } => return "invalid config.json" }
+    if !global_docker.is_empty() {
+        return "docker:$global_docker (from config.json)"
+    }
+    let global_path = resolve_default_path() catch { BadArg { .. } => return "invalid config.json" }
+    if !global_path.is_empty() {
+        return "$global_path (from config.json)"
+    }
+    let extras = resolve_extra_paths() catch { BadArg { .. } => [] }
+    let local = discover_local_with_extras(".", extras)
+    if !local.is_empty() {
+        let n = local.len()
+        let plural = if n == 1 { "log" } else { "logs" }
+        return "./ ($n local $plural found)"
+    }
+    "none in cwd (run `wplog init` or pass a path / --docker)"
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let argv = std.os.args()
+    if is_root_help_invocation(argv) {
+        let use_color = should_use_color(argv_has_no_color(argv))
+        let target = describe_live_target()
+        std.sys.Stdio.write_out(format_root_help(WPLOG_VERSION, target, use_color)) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
     let wants_json = argv_wants_json(argv)
     try {
         let cmd = cli.parse<Cli>(argv)?

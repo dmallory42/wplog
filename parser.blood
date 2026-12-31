@@ -595,6 +595,8 @@ priv fn is_wp_core_frame(line: str) -> bool {
         trimmed.contains("phar:///usr/local/bin/wp/") ||
         trimmed.contains("/usr/local/bin/wp(") ||
         trimmed.contains("wp-cli/wp-cli/") ||
+        trimmed.contains("WP_CLI\\") ||
+        trimmed.contains("Eval_Command->__invoke") ||
         trimmed.contains("{main}")
 }
 
