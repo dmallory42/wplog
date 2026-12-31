@@ -18,8 +18,17 @@ pub enum Cli {
     Stats(StatsArgs)
     /// Manage the bundled SKILL.md file.
     Skill(SkillCmd)
+    /// Generate shell completion scripts (bash, zsh, fish).
+    Completions(CompletionsArgs)
     /// Print a short CLI reference.
     Guide(GuideArgs)
+}
+
+/// Arguments for `wplog completions`.
+@derive(cli.Command)
+pub struct CompletionsArgs {
+    @cli.Command(positional: true, help: "Target shell: bash, zsh, or fish")
+    pub shell: str,
 }
 
 /// Arguments for `wplog init`.
@@ -433,9 +442,7 @@ priv fn run_list(args: ListArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
             let all_paths = filter_paths_by_source(docker_list_logs(container, extra_paths)?, args.source)
             total_found += all_paths.len()
             let picked = select_docker_logs_capped(all_paths, args.source, per_container)
-            for p in picked {
-                let content = docker_read_log(container, p)?
-                let item = summarize_log(p, "docker:$container", content)
+            for item in move docker_summarize_logs(container, picked)? {
                 if multi_docker {
                     item.name = "$container:${item.name}"
                 }
@@ -865,6 +872,22 @@ priv fn run_init(args: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio 
     }
 }
 
+priv fn run_completions(args: CompletionsArgs) needs { std.sys.Stdio } fails { BadArg, std.sys.IoError } {
+    let shell = match std.text.ascii_lower_str(args.shell.trim()) {
+        "bash" => cli.Shell.Bash,
+        "zsh" => cli.Shell.Zsh,
+        "fish" => cli.Shell.Fish,
+        _ => fail BadArg {
+            code: "invalid_arg",
+            flag: "shell",
+            value: args.shell.clone(),
+            hint: "expected one of: bash, zsh, fish",
+        },
+    }
+    let spec = cli.describe<Cli>("wplog")
+    std.sys.Stdio.write_out(cli.complete(spec, shell))?
+}
+
 /// Dispatch a parsed `Cli` subcommand.
 pub fn run(cmd: Cli) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     match cmd {
@@ -873,6 +896,7 @@ pub fn run(cmd: Cli) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Pro
         .Logs(a) => run_logs(a)?,
         .Stats(a) => run_stats(a)?,
         .Skill(s) => run_skill(s)?,
+        .Completions(c) => run_completions(c)?,
         .Guide(_) => std.sys.Stdio.write_out(agent_help_text())?,
     }
 }

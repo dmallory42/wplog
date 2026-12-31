@@ -67,6 +67,12 @@ wplog skill install
 # or: npx skills add dmallory42/wplog
 ```
 
+Shell completions (`bash`, `zsh`, `fish`):
+
+```sh
+wplog completions zsh > "${fpath[1]}/_wplog"
+```
+
 ## Configuration
 
 Resolved in order:
@@ -77,12 +83,16 @@ Resolved in order:
 4. `~/.config/wplog/config.json` (respects `XDG_CONFIG_HOME`)
 5. Current directory (`debug.log`, `wp-content/debug.log`, `wc-logs/*.log`)
 
-To include plugin-specific logs (such as `logstash.log`), add `extra_paths` to `.wplog.json` or `~/.config/wplog/config.json`:
+To map multiple local repos without placing `.wplog.json` inside them, add a `projects` map in `~/.config/wplog/config.json`:
 
 ```json
 {
-  "docker": "wordpress",
-  "extra_paths": ["wp-content/plugins/*/plugin.log"]
+  "projects": {
+    "/path/to/site": {
+      "docker": "wordpress",
+      "extra_paths": ["wp-content/plugins/*/plugin.log"]
+    }
+  }
 }
 ```
 

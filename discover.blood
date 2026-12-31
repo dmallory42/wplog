@@ -279,6 +279,89 @@ pub fn docker_read_log_from_offset(container: str, path: str, offset: u64) -> Of
     }
 }
 
+/// Parse tab-separated `<bytes>\t<entries>\t<errors>\t<path>` summary lines from `docker_summarize_logs`.
+pub fn parse_docker_summary_lines(raw: str, source_label: str) -> Vec<DiscoveredLog> {
+    let out: Vec<DiscoveredLog> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parts = trimmed.split("\t")
+        if parts.len() < 4 {
+            continue
+        }
+        let bytes = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        let entries = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        let errors = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        let path = parts[3].clone()
+        let base = basename(path)
+        out.push(DiscoveredLog {
+            name: short_log_display(base),
+            path: path,
+            source: source_label.clone(),
+            bytes: bytes,
+            entries: entries,
+            errors: errors,
+        })
+    }
+    out
+}
+
+/// Summarize multiple log files inside a running Docker container in one batched `docker exec`
+/// call, counting bytes, entries, and errors in-container without transferring full file contents.
+pub fn docker_summarize_logs(
+    container: str,
+    paths: Vec<str>,
+) -> Vec<DiscoveredLog> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if paths.is_empty() {
+        return []
+    }
+    let script = """
+for f in "$$@"; do
+  [ -f "$$f" ] || continue
+  sz=$$(wc -c < "$$f" 2>/dev/null || echo 0)
+  sz=$$(echo $$sz)
+  counts=$$(awk '
+    BEGIN { e=0; err=0; saw=0 }
+    {
+      sub(/\\r$$/, "")
+      if (substr($$0, 1, 1) == "[" && $$0 ~ /^\\[[0-9][^]]*:[^]]*\\]/) {
+        saw=1; e++
+        i = index($$0, "]")
+        rest = substr($$0, i + 1)
+        sub(/^[ \\t]+/, "", rest)
+        if (rest ~ /^PHP (Fatal|Parse) error:/ || rest ~ /^WordPress database error/) {
+          err++
+        } else if (rest !~ /^PHP (Warning|Notice|Deprecated):/) {
+          lo = tolower(rest)
+          if (index(lo, "fatal error") > 0 || index(lo, "uncaught ") > 0 || index(lo, "error") > 0) err++
+        }
+      } else if ($$0 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[^ ]+ [A-Za-z]+/) {
+        tok = tolower($$2)
+        if (tok == "debug" || tok == "info" || tok == "notice" || tok == "deprecated" || tok == "warn" || tok == "warning" || tok == "err" || tok == "error" || tok == "crit" || tok == "critical" || tok == "fatal" || tok == "alert" || tok == "emergency" || tok == "parse") {
+          saw=1; e++
+          if (tok == "err" || tok == "error" || tok == "crit" || tok == "critical" || tok == "fatal" || tok == "alert" || tok == "emergency" || tok == "parse") err++
+        }
+      } else if (!saw && $$0 ~ /[^ \\t]/) {
+        saw=1; e++
+      }
+    }
+    END { printf "%d\\t%d", e, err }
+  ' "$$f" 2>/dev/null || printf "0\\t0")
+  printf "%s\\t%s\\t%s\\n" "$$sz" "$$counts" "$$f"
+done
+"""
+    let cmd = std.sys.command("docker")
+    let args: Vec<str> = ["exec", container.clone(), "sh", "-c", script, "_"]
+    for p in paths {
+        args.push(p.clone())
+    }
+    cmd.args = move args
+    let out = std.sys.Process.run(cmd)?
+    parse_docker_summary_lines(out.stdout, "docker:$container")
+}
+
 /// Summarize a local log file in O(1) memory by streaming chunks and counting headers/errors.
 pub fn summarize_local_log(path: str) -> DiscoveredLog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let base = basename(path)
@@ -303,27 +386,6 @@ pub fn summarize_local_log(path: str) -> DiscoveredLog needs { std.sys.Fs } fail
         source: "local",
         bytes: bytes,
         entries: entries,
-        errors: errors,
-    }
-}
-
-/// Summarize a parsed log file for `wplog list` output.
-pub fn summarize_log(path: str, source: str, content: str) -> DiscoveredLog {
-    let base = basename(path)
-    let entries = parse_log(content, base)
-    let errors: u64 = 0
-    for e in entries {
-        let lvl = parse_level(e.level)
-        if lvl.rank() >= LogLevel.Error.rank() {
-            errors += 1
-        }
-    }
-    DiscoveredLog {
-        name: short_log_display(base),
-        path: path.clone(),
-        source: source.clone(),
-        bytes: content.len(),
-        entries: entries.len(),
         errors: errors,
     }
 }
@@ -449,9 +511,10 @@ pub fn format_root_help(version: str, target_status: str, use_color: bool) -> st
     out.push("  ${wp_light}stats$reset   Entry counts by severity level         ${dim}(-s, -l, -g, -v, --since, --json)$reset\n\n")
 
     out.push("${wp_heading}SETUP$reset\n")
-    out.push("  ${wp_light}init$reset    Configure default target & skill       ${dim}(--path, --docker, --local, -y)$reset\n")
-    out.push("  ${wp_light}skill$reset   Manage the bundled SKILL.md            ${dim}(install, path, print)$reset\n")
-    out.push("  ${wp_light}guide$reset   Compact reference for agents & scripts\n\n")
+    out.push("  ${wp_light}init$reset         Configure default target & skill  ${dim}(--path, --docker, --local, -y)$reset\n")
+    out.push("  ${wp_light}skill$reset        Manage the bundled SKILL.md       ${dim}(install, path, print)$reset\n")
+    out.push("  ${wp_light}completions$reset  Generate shell completions        ${dim}(bash, zsh, fish)$reset\n")
+    out.push("  ${wp_light}guide$reset        Compact reference for agents & scripts\n\n")
 
     out.push("${wp_heading}EXAMPLES$reset\n")
     out.push("  ${dim}List local logs$reset        wplog list\n")
@@ -479,7 +542,8 @@ COMMANDS
   wplog list   [PATH...] [--docker NAME...] [-s SRC] [-n N] [--json]
   wplog logs   [FILE...] [--docker NAME...] [-s SRC] [-l LEVEL] [-g TEXT] [-v TEXT...] [--since WIN] [-C N] [-n N] [-f] [--dedup] [--compact] [--app-only] [--max-entry-bytes N] [--max-bytes N] [--json]
   wplog stats  [FILE...] [--docker NAME...] [-s SRC] [--since WIN] [-l LEVEL] [-g TEXT] [-v TEXT...] [--json]
-  wplog skill  install|path|print
+  wplog skill        install|path|print
+  wplog completions  bash|zsh|fish
   wplog guide
 
 EXAMPLES

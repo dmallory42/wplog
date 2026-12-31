@@ -522,3 +522,42 @@ test "streaming list, stats, and logs match in-memory results and bound tail mem
         assert tailed.entries[4].body[1] == "… (1 WP core frame omitted)"
     }
 }
+
+test "global config projects map matches longest directory prefix and extra_paths" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("PWD", "/work/site/wp-content/plugins/my-plugin")
+        std.sys.Fs.make_dir_all("/home/dev/.config/wplog")?
+        let cfg = """
+{
+  "docker": "fallback_wp",
+  "projects": {
+    "/work": { "docker": "parent_wp" },
+    "/work/site": { "docker": "site_wp", "extra_paths": ["wp-content/plugins/*/plugin.log"] }
+  }
+}
+"""
+        std.sys.Fs.write("/home/dev/.config/wplog/config.json", std.bytes.of_str(cfg))?
+
+        assert resolve_docker_target("")? == "site_wp"
+        let extras = resolve_extra_paths()?
+        assert extras.len() == 1
+        assert extras[0] == "wp-content/plugins/*/plugin.log"
+    }
+}
+
+test "completions subcommand emits scripts for zsh, bash, fish and parses docker summaries" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let cmd = cli.parse<Cli>(["completions", "zsh"])?
+        run(cmd)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("#compdef wplog")
+    }
+
+    let parsed = parse_docker_summary_lines("1024\t12\t3\t/var/www/html/wp-content/debug.log\n", "docker:wp")
+    assert parsed.len() == 1
+    assert parsed[0].bytes == 1024
+    assert parsed[0].entries == 12
+    assert parsed[0].errors == 3
+    assert parsed[0].name == "debug.log"
+}

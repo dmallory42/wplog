@@ -1,5 +1,16 @@
 namespace wplog
 
+/// Per-directory override inside global `~/.config/wplog/config.json` (`projects` map).
+@derive(std.Json)
+pub struct ProjectConfig {
+    @std.Json(omit_empty)
+    pub path: str = ""
+    @std.Json(omit_empty)
+    pub docker: str = ""
+    @std.Json(omit_empty)
+    pub extra_paths: Vec<str> = []
+}
+
 /// Persistent configuration loaded from `.wplog.json` or `$XDG_CONFIG_HOME/wplog/config.json`.
 @derive(std.Json)
 pub struct WplogConfig {
@@ -9,6 +20,8 @@ pub struct WplogConfig {
     pub docker: str = ""
     @std.Json(omit_empty)
     pub extra_paths: Vec<str> = []
+    @std.Json(omit_empty)
+    pub projects: Map<str, ProjectConfig> = Map.new()
 }
 
 /// JSON summary returned by `wplog skill install --json`.
@@ -146,10 +159,29 @@ pub fn normalize_docker_list(raw_list: Vec<str>) -> Vec<str> {
     out
 }
 
+/// Match `$PWD` against the longest matching directory prefix in `gcfg.projects`.
+pub fn match_global_project(gcfg: WplogConfig, pwd: str) -> Option<ProjectConfig> {
+    if pwd.is_empty() || gcfg.projects.is_empty() {
+        return .None
+    }
+    let norm_pwd = std.path.normalize(pwd)
+    let best_len: u64 = 0
+    let best: Option<ProjectConfig> = .None
+    gcfg.projects.for_each { raw_dir, proj =>
+        let dir = std.path.normalize(raw_dir)
+        let matches = norm_pwd == dir || (norm_pwd.starts_with(dir) && norm_pwd.len() > dir.len() && norm_pwd.byte(dir.len()) == '/')
+        if matches && dir.len() > best_len {
+            best_len = dir.len()
+            best = .Some(proj.clone())
+        }
+    }
+    best
+}
+
 /// Resolve default local WordPress path following standard CLI precedence:
 /// 1. `WPLOG_PATH` env var
 /// 2. Project-local `.wplog.json` (`path`)
-/// 3. Global XDG config (`$XDG_CONFIG_HOME/wplog/config.json` or `~/.config/wplog/config.json`)
+/// 3. Global XDG config (`projects[<dir>].path`, then top-level `path`)
 pub fn resolve_default_path() -> str needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
     if std.sys.Env.var("WPLOG_PATH") is .Some(env_p) && !env_p.is_empty() {
         return env_p
@@ -159,8 +191,13 @@ pub fn resolve_default_path() -> str needs { std.sys.Env, std.sys.Fs } fails { B
         return proj.path
     }
     if global_config_path() is .Some(gpath) {
-        if read_config_file(gpath)? is .Some(gcfg) && !gcfg.path.is_empty() {
-            return gcfg.path
+        if read_config_file(gpath)? is .Some(gcfg) {
+            if match_global_project(gcfg, start) is .Some(mp) && !mp.path.is_empty() {
+                return mp.path
+            }
+            if !gcfg.path.is_empty() {
+                return gcfg.path
+            }
         }
     }
     ""
@@ -170,7 +207,7 @@ pub fn resolve_default_path() -> str needs { std.sys.Env, std.sys.Fs } fails { B
 /// 1. Explicit CLI `--docker` flag
 /// 2. `WPLOG_DOCKER` env var
 /// 3. Project-local `.wplog.json` (walking upward from `$PWD` or `.`)
-/// 4. Global XDG config (`$XDG_CONFIG_HOME/wplog/config.json` or `~/.config/wplog/config.json`)
+/// 4. Global XDG config (`projects[<dir>].docker`, then top-level `docker`)
 pub fn resolve_docker_target(flag: str) -> str needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
     if !flag.trim().is_empty() {
         return flag.trim()
@@ -183,8 +220,13 @@ pub fn resolve_docker_target(flag: str) -> str needs { std.sys.Env, std.sys.Fs }
         return proj.docker
     }
     if global_config_path() is .Some(gpath) {
-        if read_config_file(gpath)? is .Some(gcfg) && !gcfg.docker.is_empty() {
-            return gcfg.docker
+        if read_config_file(gpath)? is .Some(gcfg) {
+            if match_global_project(gcfg, start) is .Some(mp) && !mp.docker.is_empty() {
+                return mp.docker
+            }
+            if !gcfg.docker.is_empty() {
+                return gcfg.docker
+            }
         }
     }
     ""
@@ -216,8 +258,13 @@ pub fn resolve_extra_paths() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails
         return proj.extra_paths
     }
     if global_config_path() is .Some(gpath) {
-        if read_config_file(gpath)? is .Some(gcfg) && !gcfg.extra_paths.is_empty() {
-            return gcfg.extra_paths
+        if read_config_file(gpath)? is .Some(gcfg) {
+            if match_global_project(gcfg, start) is .Some(mp) && !mp.extra_paths.is_empty() {
+                return mp.extra_paths
+            }
+            if !gcfg.extra_paths.is_empty() {
+                return gcfg.extra_paths
+            }
         }
     }
     []
