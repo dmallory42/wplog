@@ -7,10 +7,10 @@ A CLI for browsing and filtering WordPress logs (`debug.log` and `wc-logs/*.log`
 ## Features
 
 - Parses WordPress `debug.log` and `wc-logs/*.log` files, merging multiple logs chronologically
-- Groups multi-line PHP stack traces into single entries and collapses `wp-includes/` core frames (`--app-only`)
-- Deduplicates repeated entries by normalising request IDs (`--dedup`) and strips verbose inline `CONTEXT: {...}` blobs (`--compact`)
-- Filters by log source (`-s`), severity (`-l`), substring (`-g`), time window (`--since`), and surrounding context (`-C`), or follows live (`-f`)
-- Auto-discovers logs in the current WordPress directory, or targets a configured local path or Docker container (`--docker`)
+- Groups multi-line PHP stack traces into single entries and collapses `wp-includes/` and WP-CLI frames (`--app-only`)
+- Deduplicates repeated entries by normalising request IDs (`--dedup`), strips verbose inline `CONTEXT: {...}` blobs (`--compact`), and caps oversized entries (`--max-entry-bytes`)
+- Filters by log source (`-s`), severity (`-l`), substring (`-g`), exclusions (`-v`), time window (`--since`), and surrounding context (`-C`), or follows live (`-f`)
+- Auto-discovers logs in the current WordPress directory, reads configured `extra_paths` globs, or interleaves one or more Docker containers (`--docker`)
 - Outputs bounded JSON (`--json --max-bytes`) with clean `stdout`/`stderr` separation and ships a bundled `SKILL.md` for coding agents
 
 ## Install
@@ -42,8 +42,9 @@ wplog stats
 # Bounded JSON output
 wplog logs --since 10m -l error --dedup --compact --app-only --max-bytes 12000 --json
 
-# Read from a Docker container
+# Read from one or more Docker containers
 wplog logs --docker wordpress -l error --dedup --compact
+wplog logs --docker site --docker api --since 5m -v heartbeat --compact
 ```
 
 ## Setup (optional)
@@ -70,11 +71,20 @@ wplog skill install
 
 Resolved in order:
 
-1. Explicit file/directory argument or `--docker <name>`
-2. `WPLOG_PATH` or `WPLOG_DOCKER`
+1. Explicit file/directory argument, piped stdin, or `--docker <name>`
+2. `WPLOG_PATH`, `WPLOG_DOCKER`, or `WPLOG_EXTRA_PATHS`
 3. `.wplog.json` (current or parent directory)
 4. `~/.config/wplog/config.json` (respects `XDG_CONFIG_HOME`)
 5. Current directory (`debug.log`, `wp-content/debug.log`, `wc-logs/*.log`)
+
+To include plugin-specific logs (such as `logstash.log`), add `extra_paths` to `.wplog.json` or `~/.config/wplog/config.json`:
+
+```json
+{
+  "docker": "wordpress",
+  "extra_paths": ["wp-content/plugins/*/plugin.log"]
+}
+```
 
 ## Development
 

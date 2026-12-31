@@ -243,8 +243,18 @@ pub fn parse_since_cutoff(raw: str, now_secs: i64) -> i64 fails { BadArg } {
 
 /// Shorten hashed log filenames like `my-plugin-2026-12-30-fe85fb72...log`
 /// into a compact label (`my-plugin`), while keeping `debug.log` intact.
+/// Preserves an optional `<container>:` prefix when merging multiple containers.
 pub fn short_log_name(filename: str) -> str {
-    if filename == "debug.log" || filename.is_empty() {
+    if filename.is_empty() {
+        return ""
+    }
+    if (try filename.find(":")) is .Ok(colon) && colon > 0 && colon + 1 < filename.len() {
+        let prefix = filename[0..colon + 1].clone()
+        let tail = filename[colon + 1..filename.len()].clone()
+        let rest = short_log_name(tail)
+        return "$prefix$rest"
+    }
+    if filename == "debug.log" {
         return filename.clone()
     }
     let base = if filename.ends_with(".log") {
@@ -284,6 +294,12 @@ pub fn short_log_name(filename: str) -> str {
 
 /// Short display name for `wplog list`, preserving date suffix (`my-plugin (12-30)`).
 pub fn short_log_display(filename: str) -> str {
+    if (try filename.find(":")) is .Ok(colon) && colon > 0 && colon + 1 < filename.len() {
+        let prefix = filename[0..colon + 1].clone()
+        let tail = filename[colon + 1..filename.len()].clone()
+        let rest = short_log_display(tail)
+        return "$prefix$rest"
+    }
     let short = short_log_name(filename)
     if filename == "debug.log" || short.len() + 11 > filename.len() {
         return short
@@ -576,6 +592,9 @@ priv fn is_wp_core_frame(line: str) -> bool {
         trimmed.contains("wp-settings.php") ||
         trimmed.contains("wp-load.php") ||
         trimmed.contains("wp-blog-header.php") ||
+        trimmed.contains("phar:///usr/local/bin/wp/") ||
+        trimmed.contains("/usr/local/bin/wp(") ||
+        trimmed.contains("wp-cli/wp-cli/") ||
         trimmed.contains("{main}")
 }
 

@@ -54,6 +54,102 @@ priv fn scan_log_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
+/// Result of reading newly appended log bytes from a tracked byte offset.
+pub struct OffsetRead {
+    pub data: str
+    pub reset: bool
+}
+
+priv fn is_safe_glob_path(p: str) -> bool {
+    if p.is_empty() {
+        return false
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        let ok = (b >= 'a' && b <= 'z') ||
+            (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') ||
+            b == '/' || b == '.' || b == '-' || b == '_' || b == '*' || b == '?'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn glob_match_segment(pattern: str, text: str) -> bool {
+    if pattern == "*" {
+        return true
+    }
+    let parts = pattern.split("*")
+    if parts.len() == 1 {
+        return pattern == text
+    }
+    let first = parts[0]
+    if !first.is_empty() && !text.starts_with(first) {
+        return false
+    }
+    let last = parts[parts.len() - 1]
+    if !last.is_empty() && !text.ends_with(last) {
+        return false
+    }
+    let pos: u64 = first.len()
+    let end_limit = text.len() - last.len()
+    if pos > end_limit {
+        return false
+    }
+    for i in 1..(parts.len() - 1) {
+        let seg = parts[i]
+        if seg.is_empty() {
+            continue
+        }
+        let found = text.find_from(seg, pos) catch { NotFound => return false }
+        if found + seg.len() > end_limit {
+            return false
+        }
+        pos = found + seg.len()
+    }
+    true
+}
+
+priv fn expand_local_glob(base: str, segments: Vec<str>, idx: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if idx >= segments.len() {
+        add_if_exists(base, mut out)
+        return
+    }
+    let seg = segments[idx]
+    if seg.is_empty() {
+        expand_local_glob(base, segments, idx + 1, mut out)
+        return
+    }
+    if !seg.contains("*") {
+        let next = if base.is_empty() {
+            seg.clone()
+        } else {
+            std.path.join(base, seg)
+        }
+        expand_local_glob(next, segments, idx + 1, mut out)
+        return
+    }
+    let scan_dir = if base.is_empty() { "." } else { base.clone() }
+    let items = std.sys.Fs.list(scan_dir) catch { std.sys.IoError { .. } => return }
+    let matched: Vec<str> = []
+    for item in items {
+        if glob_match_segment(seg, item.name) {
+            matched.push(item.name.clone())
+        }
+    }
+    matched.sort()
+    for name in matched {
+        let next = if base.is_empty() {
+            name.clone()
+        } else {
+            std.path.join(base, name)
+        }
+        expand_local_glob(next, segments, idx + 1, mut out)
+    }
+}
+
 /// Discover standard WordPress (`debug.log`) and `wc-logs/*.log` files under `root`.
 pub fn discover_local(root: str) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = []
@@ -66,6 +162,29 @@ pub fn discover_local(root: str) -> Vec<str> needs { std.sys.Fs } {
     scan_log_dir(std.path.join(root, "wp-content/uploads/wc-logs"), mut found)
     scan_log_dir(std.path.join(root, "uploads/wc-logs"), mut found)
     scan_log_dir(std.path.join(root, "wc-logs"), mut found)
+    found
+}
+
+/// Discover standard WordPress logs plus any configured `extra_paths` (supporting `*` globs).
+pub fn discover_local_with_extras(root: str, extra_paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let found = discover_local(root)
+    if root.ends_with(".log") || extra_paths.is_empty() {
+        return found
+    }
+    for raw in extra_paths {
+        let pat = raw.trim()
+        if pat.is_empty() {
+            continue
+        }
+        if pat.starts_with("/") {
+            let trimmed = pat[1..pat.len()].clone()
+            let segs = trimmed.split("/")
+            expand_local_glob("/", segs, 0, mut found)
+        } else {
+            let segs = pat.split("/")
+            expand_local_glob(root, segs, 0, mut found)
+        }
+    }
     found
 }
 
@@ -90,20 +209,39 @@ pub fn filter_paths_by_source(paths: Vec<str>, source_query: str) -> Vec<str> {
 }
 
 /// List WordPress log files inside a running Docker container, newest first.
-pub fn docker_list_logs(container: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+pub fn docker_list_logs(container: str, extra_paths: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let globs: Vec<str> = [
+        "/var/www/html/wp-content/debug.log",
+        "/var/www/html/wp-content/uploads/wc-logs/*.log",
+    ]
+    for raw in extra_paths {
+        let pat = raw.trim()
+        if !is_safe_glob_path(pat) {
+            continue
+        }
+        let full = if pat.starts_with("/") {
+            pat
+        } else {
+            "/var/www/html/$pat"
+        }
+        if !globs.contains(full) {
+            globs.push(move full)
+        }
+    }
+    let glob_list = std.text.join(globs, " ")
     let cmd = std.sys.command("docker")
     cmd.args = [
         "exec",
         container.clone(),
         "sh",
         "-c",
-        "ls -1t /var/www/html/wp-content/debug.log /var/www/html/wp-content/uploads/wc-logs/*.log 2>/dev/null || true",
+        "ls -1t $glob_list 2>/dev/null || true",
     ]
     let out = std.sys.Process.run(cmd)?
     let paths: Vec<str> = []
     for line in out.stdout.lines() {
         let trimmed = line.trim()
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && !paths.contains(trimmed) {
             paths.push(trimmed)
         }
     }
@@ -116,6 +254,29 @@ pub fn docker_read_log(container: str, path: str) -> str needs { std.sys.Process
     cmd.args = ["exec", container.clone(), "cat", path.clone()]
     let out = std.sys.Process.run(cmd)?
     out.stdout
+}
+
+/// Read only newly appended bytes from a Docker container log file starting at `offset`.
+/// Sets `reset = true` if the file shrank (rotated/truncated) and returns its full current content.
+pub fn docker_read_log_from_offset(container: str, path: str, offset: u64) -> OffsetRead needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("docker")
+    cmd.args = [
+        "exec",
+        container.clone(),
+        "sh",
+        "-c",
+        "f=\"$$1\"; off=\"$$2\"; sz=$$(wc -c < \"$$f\" 2>/dev/null) || exit 1; sz=$$(echo $$sz); if [ \"$$sz\" -lt \"$$off\" ]; then printf 'WPLOG_RESET\\n'; tail -c +1 \"$$f\"; elif [ \"$$sz\" -gt \"$$off\" ]; then tail -c +$$((off + 1)) \"$$f\"; fi",
+        "_",
+        path.clone(),
+        "$offset",
+    ]
+    let out = std.sys.Process.run(cmd)?
+    let raw = out.stdout
+    if raw.starts_with("WPLOG_RESET\n") {
+        OffsetRead { data: raw[12..raw.len()].clone(), reset: true }
+    } else {
+        OffsetRead { data: raw, reset: false }
+    }
 }
 
 /// Summarize a parsed log file for `wplog list` output.
@@ -239,24 +400,25 @@ pub fn agent_help_text() -> str {
 wplog: WordPress log browser
 
 COMMANDS
-  wplog init   [--docker NAME] [--local] [--yes] [--json]
-  wplog list   [PATH...] [--docker NAME] [-s SRC] [-n N] [--json]
-  wplog logs   [FILE...] [--docker NAME] [-s SRC] [-l LEVEL] [-g TEXT] [--since WIN] [-C N] [-n N] [-f] [--dedup] [--compact] [--app-only] [--max-bytes N] [--json]
-  wplog stats  [FILE...] [--docker NAME] [-s SRC] [--since WIN] [-l LEVEL] [-g TEXT] [--json]
+  wplog init   [--path DIR] [--docker NAME] [--local] [--yes] [--json]
+  wplog list   [PATH...] [--docker NAME...] [-s SRC] [-n N] [--json]
+  wplog logs   [FILE...] [--docker NAME...] [-s SRC] [-l LEVEL] [-g TEXT] [-v TEXT...] [--since WIN] [-C N] [-n N] [-f] [--dedup] [--compact] [--app-only] [--max-entry-bytes N] [--max-bytes N] [--json]
+  wplog stats  [FILE...] [--docker NAME...] [-s SRC] [--since WIN] [-l LEVEL] [-g TEXT] [-v TEXT...] [--json]
   wplog skill  install|path|print
   wplog guide
 
 EXAMPLES
   List local logs:                 wplog list --json
   Filter to one log source:        wplog logs -s fatal-errors -l error --compact --json
+  Exclude noisy background logs:   wplog logs -v heartbeat -v cron --compact
   Follow new entries:              wplog logs -s debug -l warning -f
   Last 5m errors as bounded JSON:  wplog logs --since 5m -l error --dedup --compact --app-only --max-bytes 12000 --json
-  Read from a Docker container:    wplog logs --docker <container> -l error --json
+  Read from Docker container(s):   wplog logs --docker <c1> --docker <c2> -l error --json
   Severity counts as JSON:         wplog stats --json
 
 CONFIG PRECEDENCE (highest to lowest)
-  1. CLI args / --docker   2. WPLOG_PATH / WPLOG_DOCKER   3. .wplog.json   4. ~/.config/wplog/config.json   5. cwd auto-discovery
-  Config format: {"path":"/path/to/site"} or {"docker":"wordpress"}
+  1. CLI args (--docker / PATH) or piped stdin   2. WPLOG_DOCKER / WPLOG_PATH   3. .wplog.json   4. ~/.config/wplog/config.json   5. cwd auto-discovery
+  Config format: {"path":"/path/to/site","extra_paths":["wp-content/plugins/*/plugin.log"]} or {"docker":"wordpress"}
   NO_COLOR disables colour (also disabled off-TTY).
 
 STREAMS AND JSON

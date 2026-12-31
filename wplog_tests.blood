@@ -299,3 +299,150 @@ test "local path config works via wplog init --path and WPLOG_PATH" {
         assert resolve_default_path()? == "/sites/override"
     }
 }
+
+test "explicit local path overrides saved global docker config" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("PWD", "/home/dev")
+        std.sys.Fs.make_dir_all("/home/dev/.config/wplog")?
+        std.sys.Fs.write("/home/dev/.config/wplog/config.json", std.bytes.of_str("{\"docker\":\"configured_wp\"}"))?
+        std.sys.Fs.make_dir_all("/tmp/site/wp-content")?
+        std.sys.Fs.write("/tmp/site/wp-content/debug.log", std.bytes.of_str("[30-Dec-2026 09:32:41 UTC] PHP Fatal error: Boom\n"))?
+
+        let list_cmd = cli.parse<Cli>(["list", "--json", "/tmp/site"])?
+        run(list_cmd)?
+        let report = std.json.decode<DiscoveryReport>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert report.total_found == 1
+        assert report.logs[0].errors == 1
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let logs_cmd = cli.parse<Cli>(["logs", "--json", "/tmp/site"])?
+        run(logs_cmd)?
+        let lrep = std.json.decode<AgentReport>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert lrep.summary.matched == 1
+    }
+}
+
+test "extra_paths discovers plugin globs locally and via config" {
+    provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/dev")
+        std.sys.Env.Test.set("PWD", "/site")
+        std.sys.Fs.make_dir_all("/site/wp-content/plugins/alpha")?
+        std.sys.Fs.make_dir_all("/site/wp-content/plugins/beta")?
+        std.sys.Fs.write("/site/wp-content/plugins/alpha/plugin.log", std.bytes.of_str("[30-Dec-2026 09:32:41 UTC] PHP Warning: Alpha issue\n"))?
+        std.sys.Fs.write("/site/wp-content/plugins/beta/other.txt", std.bytes.of_str("ignored\n"))?
+        std.sys.Fs.write("/site/.wplog.json", std.bytes.of_str("{\"extra_paths\":[\"wp-content/plugins/*/*.log\"]}"))?
+
+        let extras = resolve_extra_paths()?
+        assert extras.len() == 1
+        let found = discover_local_with_extras("/site", extras)
+        assert found.len() == 1
+        assert found[0] == "/site/wp-content/plugins/alpha/plugin.log"
+
+        let list_cmd = cli.parse<Cli>(["list", "--json", "/site"])?
+        run(list_cmd)?
+        let report = std.json.decode<DiscoveryReport>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+        assert report.total_found == 1
+        assert report.logs[0].name == "plugin"
+    }
+}
+
+test "exclude filter, max_entry_bytes, and WP-CLI frame collapsing" {
+    let raw = """
+[30-Dec-2026 09:32:41 UTC] PHP Fatal error: Uncaught Error: Boom in phar:///usr/local/bin/wp/vendor/wp-cli/eval-command/src/Eval_Command.php:22
+Stack trace:
+#0 phar:///usr/local/bin/wp/vendor/wp-cli/wp-cli/php/WP_CLI/Runner.php(493): eval()
+#1 /usr/local/bin/wp(4): include('phar:///usr/loc...')
+#2 /var/www/html/wp-content/plugins/my-plugin/includes/class-app.php(12): My_App::run()
+#3 {main}
+[30-Dec-2026 09:32:42 UTC] PHP Warning: Heartbeat poll tick
+[30-Dec-2026 09:32:43 UTC] WordPress database error Duplicate entry for query INSERT INTO wp_options VALUES ('a','b','c','d','e','f','g')
+"""
+    let entries = parse_log(raw, "debug.log")
+    let res = filter_entries(entries, ["debug.log"], Filter {
+        min_level: .Unknown,
+        grep: "",
+        exclude: ["heartbeat"],
+        since_secs: 0,
+        context: 0,
+        limit: 0,
+        dedup: false,
+        app_only: true,
+        compact: false,
+        max_entry_bytes: 90,
+    })
+    assert res.matched == 2
+    assert res.entries.len() == 2
+    assert res.entries[0].message.contains("… [truncated]")
+    assert res.entries[1].message.contains("… [truncated]")
+
+    // Verify WP-CLI frames collapse under trim_app_frames directly.
+    let trimmed = trim_app_frames(entries[0].body)
+    assert trimmed[1] == "… (2 WP core frames omitted)"
+    assert trimmed[2].contains("my-plugin")
+    assert trimmed[3] == "… (1 WP core frame omitted)"
+}
+
+test "duplicate short names disambiguate with dates in human header and multi-docker labels preserve prefix" {
+    assert short_log_name("api:my-plugin-2026-12-30-fe85fb72d78072432d1d9c926a98a829.log") == "api:my-plugin"
+    assert short_log_display("api:my-plugin-2026-12-30-fe85fb72d78072432d1d9c926a98a829.log") == "api:my-plugin (12-30)"
+
+    let e1 = parse_log("2026-12-30T09:00:00+00:00 ERROR First\n", "my-plugin-2026-12-30-fe85fb72d78072432d1d9c926a98a829.log")
+    let res = filter_entries(e1, [
+        "my-plugin-2026-12-31-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.log",
+        "my-plugin-2026-12-30-fe85fb72d78072432d1d9c926a98a829.log",
+    ], Filter {
+        min_level: .Unknown,
+        grep: "",
+        since_secs: 0,
+        context: 0,
+        limit: 0,
+        dedup: false,
+        app_only: false,
+        compact: false,
+    })
+    let rendered = format_human(res, FormatOptions {
+        use_color: false,
+        pretty_json: false,
+        max_bytes: 0,
+        target_hint: "",
+        filter_desc: "",
+    })
+    assert rendered.header_err.contains("my-plugin (12-31), my-plugin (12-30)")
+}
+
+test "offset reading returns only newly appended bytes and detects truncation" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let line1 = "[30-Dec-2026 09:32:41 UTC] PHP Warning: First\n"
+        let line2 = "[30-Dec-2026 09:32:42 UTC] PHP Warning: Second\n"
+        std.sys.Fs.write("/app.log", std.bytes.of_str(line1))?
+
+        let same = read_one_source_from_offset("", "/app.log", line1.len())?
+        assert same.data.is_empty()
+        assert !same.reset
+
+        std.sys.Fs.write("/app.log", std.bytes.of_str("$line1$line2"))?
+        let appended = read_one_source_from_offset("", "/app.log", line1.len())?
+        assert appended.data == line2
+        assert !appended.reset
+
+        // Truncated/rotated log resets from byte 0.
+        std.sys.Fs.write("/app.log", std.bytes.of_str("short\n"))?
+        let rotated = read_one_source_from_offset("", "/app.log", line1.len() + line2.len())?
+        assert rotated.reset
+        assert rotated.data == "short\n"
+    }
+}
+
+test "docker list/log cap pins debug.log when no source filter is active" {
+    let all: Vec<str> = [
+        "/var/www/html/wp-content/uploads/wc-logs/a.log",
+        "/var/www/html/wp-content/uploads/wc-logs/b.log",
+        "/var/www/html/wp-content/uploads/wc-logs/c.log",
+        "/var/www/html/wp-content/debug.log",
+    ]
+    let picked = select_docker_logs_capped(all, "", 2)
+    assert picked.len() == 2
+    assert picked[0].ends_with("a.log")
+    assert picked[1].ends_with("debug.log")
+}

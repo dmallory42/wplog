@@ -27,12 +27,14 @@ pub fn parse_format_strict(raw: str) -> OutputFormat fails { BadArg } {
 pub struct Filter {
     pub min_level: LogLevel
     pub grep: str
+    pub exclude: Vec<str> = []
     pub since_secs: i64
     pub context: u64
     pub limit: u64
     pub dedup: bool
     pub app_only: bool
     pub compact: bool
+    pub max_entry_bytes: u64 = 0
 }
 
 /// Result of filtering/deduping entries before output-budget truncation.
@@ -146,6 +148,15 @@ pub fn matches_filter(entry: LogEntry, f: Filter) -> bool {
         let needle = std.text.ascii_lower_str(f.grep)
         if !entry_contains_ci(entry, needle) {
             return false
+        }
+    }
+
+    for pat in f.exclude {
+        if !pat.is_empty() {
+            let needle = std.text.ascii_lower_str(pat)
+            if entry_contains_ci(entry, needle) {
+                return false
+            }
         }
     }
 
@@ -265,8 +276,44 @@ pub fn dedup_entries(entries: Vec<LogEntry>) -> Vec<LogEntry> {
     out
 }
 
+/// Cap an individual entry's message and body to roughly `max_bytes` so a single huge
+/// SQL error or JSON dump does not drown out surrounding entries or exhaust `--max-bytes`.
+pub fn truncate_entry_bytes(mut entry: LogEntry, max_bytes: u64) {
+    if max_bytes == 0 {
+        return
+    }
+    if entry.message.len() > max_bytes {
+        let cut = entry.message.floor_char_boundary(max_bytes)
+        let trimmed = entry.message[0..cut].clone()
+        trimmed.push(" … [truncated]")
+        entry.message = move trimmed
+        if !entry.body.is_empty() {
+            let n = entry.body.len()
+            let plural = if n == 1 { "" } else { "s" }
+            entry.body = ["… ($n body line$plural truncated)"]
+        }
+        return
+    }
+
+    let used = entry.message.len()
+    let kept: Vec<str> = []
+    let total_body = entry.body.len()
+    for i in 0..total_body {
+        let line = entry.body[i]
+        if used + line.len() + 1 > max_bytes {
+            let remaining = total_body - i
+            let plural = if remaining == 1 { "" } else { "s" }
+            kept.push("… ($remaining body line$plural truncated)")
+            break
+        }
+        used += line.len() + 1
+        kept.push(line.clone())
+    }
+    entry.body = move kept
+}
+
 /// Filter `entries`, expand `--context`, strip context if `--compact`, trim stack frames if
-/// `--app-only`, deduplicate if `--dedup`, and apply tail `--limit`.
+/// `--app-only`, cap per-entry size if `--max-entry-bytes`, deduplicate if `--dedup`, and apply tail `--limit`.
 pub fn filter_entries(entries: Vec<LogEntry>, sources: Vec<str>, f: Filter) -> FilterResult {
     let total = entries.len()
     let include = Vec.filled(total, false)
@@ -295,6 +342,9 @@ pub fn filter_entries(entries: Vec<LogEntry>, sources: Vec<str>, f: Filter) -> F
             }
             if f.app_only && item.body.len() > 0 {
                 item.body = trim_app_frames(item.body)
+            }
+            if f.max_entry_bytes > 0 {
+                truncate_entry_bytes(mut item, f.max_entry_bytes)
             }
             selected.push(move item)
         }
@@ -490,11 +540,15 @@ priv fn level_bar_color(level_str: str, use_color: bool) -> str {
     }
 }
 
+priv fn source_col_cap(label: str) -> u64 {
+    if label.contains(":") { 24 } else { 16 }
+}
+
 priv fn compute_source_col_width(entries: Vec<LogEntry>) -> u64 {
     let max_w: u64 = 0
     for e in entries {
         if !e.file.is_empty() {
-            let short = truncate_ascii(short_log_name(e.file), 16)
+            let short = truncate_ascii(short_log_name(e.file), source_col_cap(e.file))
             if short.len() > max_w {
                 max_w = short.len()
             }
@@ -533,7 +587,7 @@ priv fn format_single_human(
         let short = if entry.file.is_empty() {
             ""
         } else {
-            truncate_ascii(short_log_name(entry.file), 16)
+            truncate_ascii(short_log_name(entry.file), source_col_cap(entry.file))
         }
         let padded = pad_right(short, source_width)
         out.push("$dim$padded$reset  ")
@@ -606,6 +660,25 @@ pub fn format_stream_entry(
     format_single_human(entry, source_width, grep, style.use_color, style.pretty_json)
 }
 
+priv fn format_source_header_names(sources: Vec<str>) -> Vec<str> {
+    let short_counts: Map<str, u64> = Map.new()
+    for s in sources {
+        let sh = short_log_name(s)
+        let cur = short_counts.lookup(sh) ?? 0
+        short_counts.insert(move sh, cur + 1)
+    }
+    let out: Vec<str> = []
+    for s in sources {
+        let sh = short_log_name(s)
+        if (short_counts.lookup(sh) ?? 0) > 1 {
+            out.push(short_log_display(s))
+        } else {
+            out.push(move sh)
+        }
+    }
+    out
+}
+
 /// Format entries for terminal output with strict `stdout` / `stderr` separation.
 pub fn format_human(res: FilterResult, opts: FormatOptions) -> RenderedOutput {
     let dim = if opts.use_color { "\x1b[90m" } else { "" }
@@ -616,10 +689,11 @@ pub fn format_human(res: FilterResult, opts: FormatOptions) -> RenderedOutput {
     if res.sources.len() > 0 {
         let src_count = res.sources.len()
         let plural = if src_count == 1 { "log" } else { "logs" }
+        let formatted_names = format_source_header_names(res.sources)
         let names: Vec<str> = []
         let show_n = if src_count > 3 { 3 } else { src_count }
         for i in 0..show_n {
-            names.push(short_log_name(res.sources[i]))
+            names.push(formatted_names[i].clone())
         }
         let joined = std.text.join(names, ", ")
         let extra = if src_count > 3 { ", +${src_count - 3} more" } else { "" }

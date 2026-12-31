@@ -4,7 +4,7 @@ namespace wplog
 @derive(cli.Command)
 @cli.Command(
     name: "wplog",
-    version: "0.5.0",
+    version: "0.6.0",
     after_help: "Examples:\n  wplog list\n  wplog logs -l error --dedup --compact --app-only\n  wplog logs -s debug -l warning -f\n  wplog logs --docker <container> -l error\n  wplog init",
 )
 pub enum Cli {
@@ -75,8 +75,8 @@ pub struct SkillPathArgs {
 /// Arguments for `wplog list`.
 @derive(cli.Command)
 pub struct ListArgs {
-    @cli.Command(env: "WPLOG_DOCKER", help: "Discover logs inside a running Docker container", default: "")
-    pub docker: str,
+    @cli.Command(help: "Discover logs inside running Docker container(s); repeatable (fallback: WPLOG_DOCKER)")
+    pub docker: Vec<str>,
     @cli.Command(short: "s", help: "Filter log files by source/filename substring (e.g. debug, fatal-errors)", default: "")
     pub source: str,
     @cli.Command(short: "n", help: "Maximum number of newest log files to show (0 = default 15)", default: "0")
@@ -92,14 +92,16 @@ pub struct ListArgs {
 /// Arguments for `wplog logs`.
 @derive(cli.Command)
 pub struct LogsArgs {
-    @cli.Command(section: "Source", env: "WPLOG_DOCKER", help: "Read logs from a running Docker container", default: "")
-    pub docker: str,
+    @cli.Command(section: "Source", help: "Read logs from running Docker container(s); repeatable (fallback: WPLOG_DOCKER)")
+    pub docker: Vec<str>,
     @cli.Command(section: "Source", short: "s", help: "Filter log files by source/filename substring (e.g. debug, fatal-errors)", default: "")
     pub source: str,
     @cli.Command(section: "Filtering", short: "l", help: "Minimum severity: debug, info, notice, warning, error, critical", default: "")
     pub level: str,
     @cli.Command(section: "Filtering", short: "g", help: "Case-insensitive substring match across message and stack trace", default: "")
     pub grep: str,
+    @cli.Command(section: "Filtering", short: "v", help: "Exclude entries matching substring (case-insensitive, repeatable)")
+    pub exclude: Vec<str>,
     @cli.Command(section: "Filtering", help: "Only entries since relative window (30s, 5m, 2h, 1d) or RFC3339", default: "")
     pub since: str,
     @cli.Command(section: "Filtering", short: "C", help: "Include N surrounding entries before and after each match", default: "0")
@@ -110,9 +112,11 @@ pub struct LogsArgs {
     pub dedup: bool,
     @cli.Command(section: "Noise Control", help: "Strip inline CONTEXT: {...} JSON")
     pub compact: bool,
-    @cli.Command(section: "Noise Control", help: "Collapse WordPress core stack frames")
+    @cli.Command(section: "Noise Control", help: "Collapse WordPress core and WP-CLI stack frames")
     pub app_only: bool,
-    @cli.Command(section: "Noise Control", help: "Cap output size in bytes, dropping oldest entries first", default: "0")
+    @cli.Command(section: "Noise Control", help: "Cap each individual entry's message and body in bytes (0 = unlimited)", default: "0")
+    pub max_entry_bytes: u64,
+    @cli.Command(section: "Noise Control", help: "Cap total output size in bytes, dropping oldest entries first", default: "0")
     pub max_bytes: u64,
     @cli.Command(section: "Output", short: "f", help: "Follow active log(s) and stream new entries live (defaults to last 20 backfill)")
     pub follow: bool,
@@ -131,14 +135,16 @@ pub struct LogsArgs {
 /// Arguments for `wplog stats`.
 @derive(cli.Command)
 pub struct StatsArgs {
-    @cli.Command(env: "WPLOG_DOCKER", help: "Read logs from a running Docker container", default: "")
-    pub docker: str,
+    @cli.Command(help: "Read logs from running Docker container(s); repeatable (fallback: WPLOG_DOCKER)")
+    pub docker: Vec<str>,
     @cli.Command(short: "s", help: "Filter log files by source/filename substring (e.g. debug, fatal-errors)", default: "")
     pub source: str,
     @cli.Command(short: "l", help: "Minimum severity: debug, info, notice, warning, error, critical", default: "")
     pub level: str,
     @cli.Command(short: "g", help: "Case-insensitive substring filter", default: "")
     pub grep: str,
+    @cli.Command(short: "v", help: "Exclude entries matching substring (case-insensitive, repeatable)")
+    pub exclude: Vec<str>,
     @cli.Command(help: "Only entries since relative window (30s, 5m, 2h, 1d) or RFC3339", default: "")
     pub since: str,
     @cli.Command(help: "Emit structured JSON instead of bar chart")
@@ -158,18 +164,26 @@ const DEFAULT_DOCKER_FILES: u64 = 5
 const DEFAULT_FOLLOW_BACKFILL: u64 = 20
 const DOCKER_DEBUG_LOG: str = "/var/www/html/wp-content/debug.log"
 
-priv fn select_default_docker_logs(all: Vec<str>, source_query: str) -> Vec<str> {
+priv fn select_docker_logs_capped(all: Vec<str>, source_query: str, cap: u64) -> Vec<str> {
     let candidates = filter_paths_by_source(all, source_query)
-    if candidates.len() <= DEFAULT_DOCKER_FILES {
+    if candidates.len() <= cap || cap == 0 {
         return candidates
     }
-    let picked = candidates.slice(0, DEFAULT_DOCKER_FILES)
+    let picked = candidates.slice(0, cap)
     if source_query.trim().is_empty() &&
         !picked.contains(DOCKER_DEBUG_LOG) &&
         candidates.contains(DOCKER_DEBUG_LOG) {
-        picked[DEFAULT_DOCKER_FILES - 1] = DOCKER_DEBUG_LOG.clone()
+        picked[cap - 1] = DOCKER_DEBUG_LOG.clone()
     }
     picked
+}
+
+priv fn build_docker_hint(dockers: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for d in dockers {
+        parts.push("--docker $d")
+    }
+    std.text.join(parts, " ")
 }
 
 priv fn should_use_color(no_color: bool) -> bool needs { std.sys.Env, std.sys.Stdio } {
@@ -182,19 +196,25 @@ priv fn should_use_color(no_color: bool) -> bool needs { std.sys.Env, std.sys.St
     std.sys.Stdio.is_tty(1)
 }
 
-priv struct ResolvedPaths {
+priv struct LogTarget {
     docker: str
-    paths: Vec<str>
+    path: str
+    label: str
+}
+
+priv struct ResolvedPaths {
+    targets: Vec<LogTarget>
     from_stdin: bool
     target_hint: str
 }
 
 priv fn resolve_log_paths(
-    docker: str,
+    dockers: Vec<str>,
     files: Vec<str>,
     source_query: str,
+    extra_paths: Vec<str>,
 ) -> ResolvedPaths needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero } {
-    let target_hint = if !docker.is_empty() { "--docker $docker" } else { "" }
+    let target_hint = build_docker_hint(dockers)
     if !source_query.trim().is_empty() {
         if target_hint.is_empty() {
             target_hint = "-s $source_query"
@@ -203,14 +223,23 @@ priv fn resolve_log_paths(
         }
     }
 
-    if !docker.is_empty() {
-        let paths = if files.is_empty() {
-            let all = docker_list_logs(docker)?
-            select_default_docker_logs(all, source_query)
-        } else {
-            filter_paths_by_source(files, source_query)
+    if !dockers.is_empty() {
+        let multi_docker = dockers.len() > 1
+        let targets: Vec<LogTarget> = []
+        for container in dockers {
+            let paths = if files.is_empty() {
+                let all = docker_list_logs(container, extra_paths)?
+                select_docker_logs_capped(all, source_query, DEFAULT_DOCKER_FILES)
+            } else {
+                filter_paths_by_source(files, source_query)
+            }
+            for p in paths {
+                let base = basename(p)
+                let label = if multi_docker { "$container:$base" } else { base }
+                targets.push(LogTarget { docker: container.clone(), path: p.clone(), label: label })
+            }
         }
-        return ResolvedPaths { docker: docker.clone(), paths: paths, from_stdin: false, target_hint: target_hint }
+        return ResolvedPaths { targets: targets, from_stdin: false, target_hint: target_hint }
     }
 
     if !files.is_empty() {
@@ -219,7 +248,7 @@ priv fn resolve_log_paths(
             if f.ends_with(".log") {
                 expanded.push(f.clone())
             } else {
-                for found in move discover_local(f) {
+                for found in move discover_local_with_extras(f, extra_paths) {
                     if !expanded.contains(found) {
                         expanded.push(move found)
                     }
@@ -227,16 +256,20 @@ priv fn resolve_log_paths(
             }
         }
         let paths = filter_paths_by_source(expanded, source_query)
-        return ResolvedPaths { docker: "", paths: paths, from_stdin: false, target_hint: target_hint }
+        let targets: Vec<LogTarget> = []
+        for p in paths {
+            targets.push(LogTarget { docker: "", path: p.clone(), label: basename(p) })
+        }
+        return ResolvedPaths { targets: targets, from_stdin: false, target_hint: target_hint }
     }
 
     if !std.sys.Stdio.is_tty(0) {
-        return ResolvedPaths { docker: "", paths: [], from_stdin: true, target_hint: target_hint }
+        return ResolvedPaths { targets: [], from_stdin: true, target_hint: target_hint }
     }
 
     let root = resolve_default_path()?
     let scan_root = if root.is_empty() { "." } else { root }
-    let local = filter_paths_by_source(discover_local(scan_root), source_query)
+    let local = filter_paths_by_source(discover_local_with_extras(scan_root, extra_paths), source_query)
     if local.is_empty() {
         fail BadArg {
             code: "no_sources",
@@ -245,7 +278,11 @@ priv fn resolve_log_paths(
             hint: "pass a log path or WordPress directory, pipe stdin, or run `wplog init`",
         }
     }
-    ResolvedPaths { docker: "", paths: local, from_stdin: false, target_hint: target_hint }
+    let targets: Vec<LogTarget> = []
+    for p in local {
+        targets.push(LogTarget { docker: "", path: p.clone(), label: basename(p) })
+    }
+    ResolvedPaths { targets: targets, from_stdin: false, target_hint: target_hint }
 }
 
 priv struct LoadedLogs {
@@ -262,12 +299,33 @@ priv fn read_one_source(docker: str, path: str) -> str needs { std.sys.Fs, std.s
     }
 }
 
+priv fn read_one_source_from_offset(docker: str, path: str, offset: u64) -> OffsetRead needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    if !docker.is_empty() {
+        return docker_read_log_from_offset(docker, path, offset)?
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        if st.len == offset {
+            return OffsetRead { data: "", reset: false }
+        }
+    }
+    let content = std.sys.Fs.read_text(path)?
+    if content.len() < offset {
+        OffsetRead { data: content, reset: true }
+    } else if content.len() == offset {
+        OffsetRead { data: "", reset: false }
+    } else {
+        let start = content.floor_char_boundary(offset)
+        OffsetRead { data: content[start..content.len()].clone(), reset: false }
+    }
+}
+
 priv fn load_logs(
-    docker: str,
+    dockers: Vec<str>,
     files: Vec<str>,
     source_query: str,
+    extra_paths: Vec<str>,
 ) -> LoadedLogs needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
-    let resolved = resolve_log_paths(docker, files, source_query)?
+    let resolved = resolve_log_paths(dockers, files, source_query, extra_paths)?
     let entries: Vec<LogEntry> = []
     let sources: Vec<str> = []
 
@@ -280,12 +338,11 @@ priv fn load_logs(
         return LoadedLogs { entries: entries, sources: sources, target_hint: resolved.target_hint }
     }
 
-    let multi = resolved.paths.len() > 1
-    for p in resolved.paths {
-        let base = basename(p)
-        sources.push(base.clone())
-        let content = read_one_source(resolved.docker, p)?
-        let label = if multi { base } else { "" }
+    let multi = resolved.targets.len() > 1
+    for t in resolved.targets {
+        sources.push(t.label.clone())
+        let content = read_one_source(t.docker, t.path)?
+        let label = if multi { t.label } else { "" }
         for e in move parse_log(content, label) {
             entries.push(move e)
         }
@@ -322,27 +379,48 @@ priv fn describe_filters(args: LogsArgs) -> str {
     if !args.grep.is_empty() {
         parts.push("grep='${args.grep}'")
     }
+    for ex in args.exclude {
+        if !ex.is_empty() {
+            parts.push("exclude='$ex'")
+        }
+    }
     std.text.join(parts, ", ")
 }
 
 priv fn run_list(args: ListArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
-    let docker = resolve_docker_target(args.docker)?
+    let dockers = resolve_docker_targets(args.docker, args.paths.is_empty())?
+    let extra_paths = resolve_extra_paths()?
     let max_files = if args.limit > 0 { args.limit } else { DEFAULT_LIST_LIMIT }
     let logs: Vec<DiscoveredLog> = []
     let total_found: u64 = 0
     let source_label = ""
     let target_hint = ""
 
-    if !docker.is_empty() {
-        source_label = "docker:$docker"
-        target_hint = "--docker $docker"
-        let all_paths = filter_paths_by_source(docker_list_logs(docker)?, args.source)
-        total_found = all_paths.len()
-        let take = if all_paths.len() > max_files { max_files } else { all_paths.len() }
-        for i in 0..take {
-            let p = all_paths[i]
-            let content = docker_read_log(docker, p)?
-            logs.push(summarize_log(p, source_label, content))
+    if !dockers.is_empty() {
+        let multi_docker = dockers.len() > 1
+        let labels: Vec<str> = []
+        for d in dockers {
+            labels.push("docker:$d")
+        }
+        source_label = std.text.join(labels, ", ")
+        target_hint = build_docker_hint(dockers)
+        let per_container = if multi_docker && max_files >= dockers.len() {
+            max_files / dockers.len()
+        } else {
+            max_files
+        }
+        for container in dockers {
+            let all_paths = filter_paths_by_source(docker_list_logs(container, extra_paths)?, args.source)
+            total_found += all_paths.len()
+            let picked = select_docker_logs_capped(all_paths, args.source, per_container)
+            for p in picked {
+                let content = docker_read_log(container, p)?
+                let item = summarize_log(p, "docker:$container", content)
+                if multi_docker {
+                    item.name = "$container:${item.name}"
+                }
+                logs.push(move item)
+            }
         }
     } else {
         let default_root = resolve_default_path()?
@@ -356,7 +434,7 @@ priv fn run_list(args: ListArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
         source_label = std.text.join(roots, ", ")
         let raw_paths: Vec<str> = []
         for root in roots {
-            for p in move discover_local(root) {
+            for p in move discover_local_with_extras(root, extra_paths) {
                 if !raw_paths.contains(p) {
                     raw_paths.push(move p)
                 }
@@ -381,11 +459,12 @@ priv fn run_list(args: ListArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Proces
 
 priv fn run_logs_follow(
     args: LogsArgs,
-    docker: str,
+    dockers: Vec<str>,
+    extra_paths: Vec<str>,
     fmt: OutputFormat,
     filter: Filter,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
-    let resolved = resolve_log_paths(docker, args.files, args.source)?
+    let resolved = resolve_log_paths(dockers, args.files, args.source, extra_paths)?
     if resolved.from_stdin {
         fail BadArg {
             code: "invalid_arg",
@@ -400,27 +479,28 @@ priv fn run_logs_follow(
     let dim = if use_color { "\x1b[90m" } else { "" }
     let reset = if use_color { "\x1b[0m" } else { "" }
 
-    let multi = resolved.paths.len() > 1
+    let multi = resolved.targets.len() > 1
     let source_width: u64 = 0
     if multi {
-        for p in resolved.paths {
-            let s = truncate_ascii(short_log_name(basename(p)), 16)
+        for t in resolved.targets {
+            let cap: u64 = if t.label.contains(":") { 24 } else { 16 }
+            let s = truncate_ascii(short_log_name(t.label), cap)
             if s.len() > source_width {
                 source_width = s.len()
             }
         }
     }
 
-    let seen_counts: Map<str, u64> = Map.new()
+    let offsets: Map<str, u64> = Map.new()
     let initial_entries: Vec<LogEntry> = []
     let sources: Vec<str> = []
 
-    for p in resolved.paths {
-        let base = basename(p)
-        sources.push(base.clone())
-        let content = read_one_source(resolved.docker, p)?
-        let parsed = parse_log(content, if multi { base } else { "" })
-        seen_counts.insert(p.clone(), parsed.len())
+    for t in resolved.targets {
+        sources.push(t.label.clone())
+        let content = read_one_source(t.docker, t.path)?
+        let key = "${t.docker}\n${t.path}"
+        offsets.insert(move key, content.len())
+        let parsed = parse_log(content, if multi { t.label } else { "" })
         for e in move parsed {
             initial_entries.push(move e)
         }
@@ -433,17 +513,19 @@ priv fn run_logs_follow(
     let initial_filter = Filter {
         min_level: filter.min_level,
         grep: filter.grep.clone(),
+        exclude: filter.exclude.clone(),
         since_secs: filter.since_secs,
         context: filter.context,
         limit: backfill_limit,
         dedup: filter.dedup,
         app_only: filter.app_only,
         compact: filter.compact,
+        max_entry_bytes: filter.max_entry_bytes,
     }
     let res = filter_entries(initial_entries, sources, initial_filter)
 
     if !stream_json {
-        let n = resolved.paths.len()
+        let n = resolved.targets.len()
         let plural = if n == 1 { "log" } else { "logs" }
         std.sys.Stdio.write_err_bytes("${dim}Following $n $plural (Ctrl+C to stop)$reset\n")?
     }
@@ -462,31 +544,39 @@ priv fn run_logs_follow(
         }
     }
 
-    // Poll every 1s for newly appended entries.
+    // Poll every 1s for newly appended bytes using tracked byte offsets.
     let live_filter = Filter {
         min_level: filter.min_level,
         grep: filter.grep.clone(),
+        exclude: filter.exclude.clone(),
         since_secs: 0,
         context: 0,
         limit: 0,
         dedup: false,
         app_only: filter.app_only,
         compact: filter.compact,
+        max_entry_bytes: filter.max_entry_bytes,
     }
     loop {
         std.sys.Clock.sleep(std.time.seconds(1))
         let fresh: Vec<LogEntry> = []
-        for p in resolved.paths {
-            let content = read_one_source(resolved.docker, p) catch {
+        for t in resolved.targets {
+            let key = "${t.docker}\n${t.path}"
+            let prev = offsets.lookup(key) ?? 0
+            let delta = read_one_source_from_offset(t.docker, t.path, prev) catch {
                 std.sys.IoError { .. } | std.sys.Nonzero { .. } | std.Malformed { .. } => continue,
             }
-            let base = basename(p)
-            let parsed = parse_log(content, if multi { base } else { "" })
-            let prev = seen_counts.lookup(p) ?? 0
-            let start = if parsed.len() < prev { 0 } else { prev }
-            seen_counts.insert(p.clone(), parsed.len())
-            for i in start..parsed.len() {
-                fresh.push(parsed[i].clone())
+            if delta.data.is_empty() {
+                if delta.reset {
+                    offsets.insert(move key, 0)
+                }
+                continue
+            }
+            let next_offset = if delta.reset { delta.data.len() } else { prev + delta.data.len() }
+            offsets.insert(move key, next_offset)
+            let parsed = parse_log(delta.data, if multi { t.label } else { "" })
+            for e in move parsed {
+                fresh.push(move e)
             }
         }
         if fresh.is_empty() {
@@ -512,7 +602,9 @@ priv fn run_logs_follow(
 }
 
 priv fn run_logs(args: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
-    let docker = resolve_docker_target(args.docker)?
+    let has_piped_stdin = !std.sys.Stdio.is_tty(0)
+    let dockers = resolve_docker_targets(args.docker, args.files.is_empty() && !has_piped_stdin)?
+    let extra_paths = resolve_extra_paths()?
     let fmt = if args.json { OutputFormat.Json } else { parse_format_strict(args.format)? }
     let min_level = parse_level_strict(args.level)?
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
@@ -521,20 +613,22 @@ priv fn run_logs(args: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
     let filter = Filter {
         min_level: min_level,
         grep: args.grep.clone(),
+        exclude: args.exclude.clone(),
         since_secs: since_secs,
         context: args.context,
         limit: args.limit,
         dedup: args.dedup,
         app_only: args.app_only,
         compact: args.compact,
+        max_entry_bytes: args.max_entry_bytes,
     }
 
     if args.follow {
-        run_logs_follow(args, docker, fmt, filter)?
+        run_logs_follow(args, dockers, extra_paths, fmt, filter)?
         return
     }
 
-    let loaded = load_logs(docker, args.files, args.source)?
+    let loaded = load_logs(dockers, args.files, args.source, extra_paths)?
     let res = filter_entries(loaded.entries, loaded.sources, filter)
 
     match fmt {
@@ -558,22 +652,26 @@ priv fn run_logs(args: LogsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
 }
 
 priv fn run_stats(args: StatsArgs) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadArg, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
-    let docker = resolve_docker_target(args.docker)?
+    let has_piped_stdin = !std.sys.Stdio.is_tty(0)
+    let dockers = resolve_docker_targets(args.docker, args.files.is_empty() && !has_piped_stdin)?
+    let extra_paths = resolve_extra_paths()?
     let min_level = parse_level_strict(args.level)?
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
     let since_secs = parse_since_cutoff(args.since, now_secs)?
 
-    let loaded = load_logs(docker, args.files, args.source)?
+    let loaded = load_logs(dockers, args.files, args.source, extra_paths)?
 
     let res = filter_entries(loaded.entries, loaded.sources, Filter {
         min_level: min_level,
         grep: args.grep.clone(),
+        exclude: args.exclude.clone(),
         since_secs: since_secs,
         context: 0,
         limit: 0,
         dedup: false,
         app_only: false,
         compact: false,
+        max_entry_bytes: 0,
     })
 
     let rendered = format_stats(res, RenderStyle {

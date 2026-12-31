@@ -7,6 +7,8 @@ pub struct WplogConfig {
     pub path: str = ""
     @std.Json(omit_empty)
     pub docker: str = ""
+    @std.Json(omit_empty)
+    pub extra_paths: Vec<str> = []
 }
 
 /// JSON summary returned by `wplog skill install --json`.
@@ -119,6 +121,31 @@ pub fn write_config_file(path: str, cfg: WplogConfig) needs { std.sys.Fs } fails
     std.sys.Fs.write(path, std.bytes.of_str(pretty))?
 }
 
+/// Split comma-separated values, trimming whitespace and dropping empty items.
+pub fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Normalize repeatable `--docker` CLI values (also accepting comma-separated names).
+pub fn normalize_docker_list(raw_list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw_list {
+        for part in split_csv(item) {
+            if !out.contains(part) {
+                out.push(part.clone())
+            }
+        }
+    }
+    out
+}
+
 /// Resolve default local WordPress path following standard CLI precedence:
 /// 1. `WPLOG_PATH` env var
 /// 2. Project-local `.wplog.json` (`path`)
@@ -140,12 +167,16 @@ pub fn resolve_default_path() -> str needs { std.sys.Env, std.sys.Fs } fails { B
 }
 
 /// Resolve effective Docker target following standard CLI precedence:
-/// 1. CLI `--docker` flag / `WPLOG_DOCKER` env var (already bound into `flag_or_env`)
-/// 2. Project-local `.wplog.json` (walking upward from `$PWD` or `.`)
-/// 3. Global XDG config (`$XDG_CONFIG_HOME/wplog/config.json` or `~/.config/wplog/config.json`)
-pub fn resolve_docker_target(flag_or_env: str) -> str needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
-    if !flag_or_env.is_empty() {
-        return flag_or_env.clone()
+/// 1. Explicit CLI `--docker` flag
+/// 2. `WPLOG_DOCKER` env var
+/// 3. Project-local `.wplog.json` (walking upward from `$PWD` or `.`)
+/// 4. Global XDG config (`$XDG_CONFIG_HOME/wplog/config.json` or `~/.config/wplog/config.json`)
+pub fn resolve_docker_target(flag: str) -> str needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
+    if !flag.trim().is_empty() {
+        return flag.trim()
+    }
+    if std.sys.Env.var("WPLOG_DOCKER") is .Some(env_d) && !env_d.trim().is_empty() {
+        return env_d.trim()
     }
     let start = std.sys.Env.var("PWD") ?? ""
     if find_project_config(start)? is .Some(proj) && !proj.docker.is_empty() {
@@ -157,6 +188,39 @@ pub fn resolve_docker_target(flag_or_env: str) -> str needs { std.sys.Env, std.s
         }
     }
     ""
+}
+
+/// Resolve configured Docker target(s), falling back to env/config only when `allow_config_fallback` is true.
+pub fn resolve_docker_targets(
+    cli_dockers: Vec<str>,
+    allow_config_fallback: bool,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
+    let explicit = normalize_docker_list(cli_dockers)
+    if !explicit.is_empty() {
+        return explicit
+    }
+    if !allow_config_fallback {
+        return []
+    }
+    let resolved = resolve_docker_target("")?
+    split_csv(resolved)
+}
+
+/// Resolve extra log paths/globs from `WPLOG_EXTRA_PATHS`, project `.wplog.json`, or global config.
+pub fn resolve_extra_paths() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { BadArg } {
+    if std.sys.Env.var("WPLOG_EXTRA_PATHS") is .Some(env_x) && !env_x.trim().is_empty() {
+        return split_csv(env_x)
+    }
+    let start = std.sys.Env.var("PWD") ?? ""
+    if find_project_config(start)? is .Some(proj) && !proj.extra_paths.is_empty() {
+        return proj.extra_paths
+    }
+    if global_config_path() is .Some(gpath) {
+        if read_config_file(gpath)? is .Some(gcfg) && !gcfg.extra_paths.is_empty() {
+            return gcfg.extra_paths
+        }
+    }
+    []
 }
 
 /// Resolve the target Agent Skill path (`~/.agents/skills/wplog/SKILL.md` or `.agents/skills/wplog/SKILL.md`).
@@ -197,7 +261,7 @@ pub fn install_skill_file(path: str) needs { std.sys.Fs } fails { std.sys.IoErro
 
 /// Canonical `SKILL.md` embedded in the binary so `wplog skill install` stays in sync.
 pub fn skill_markdown() -> str {
-    """
+    let doc = """
 ---
 name: wplog
 description: Browse, filter, and deduplicate WordPress debug.log and wc-logs/*.log files locally or in Docker, with bounded JSON output. Use when debugging WordPress errors, PHP stack traces, or plugin logs.
@@ -205,7 +269,7 @@ description: Browse, filter, and deduplicate WordPress debug.log and wc-logs/*.l
 
 # wplog
 
-Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPress logs. It groups multi-line PHP stack traces, deduplicates repeated entries, collapses WordPress core frames, strips `CONTEXT: {...}` blobs with `--compact`, and respects `--max-bytes` with valid JSON.
+Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPress logs. It groups multi-line PHP stack traces, deduplicates repeated entries, collapses WordPress core and WP-CLI frames, strips `CONTEXT: {...}` blobs with `--compact`, and respects `--max-bytes` with valid JSON.
 
 ## Workflow
 
@@ -218,10 +282,11 @@ Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPre
    ```bash
    wplog logs --since 10m -l error --dedup --compact --app-only --max-bytes 12000 --json
    ```
-3. Narrow to one source or search term with surrounding entries:
+3. Narrow to one source or filter out background noise:
    ```bash
    wplog logs -s debug -l warning --app-only -n 15 --json
    wplog logs -s fatal-errors -g "Uncaught" -C 2 --json
+   wplog logs -v heartbeat -v cron --max-entry-bytes 500 --json
    ```
 4. Inspect the full `CONTEXT` payload for one entry by dropping `--compact`:
    ```bash
@@ -233,19 +298,32 @@ Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPre
 | Flag | Purpose |
 |---|---|
 | `[FILE...]` | Local log file(s); omitted reads piped stdin, `WPLOG_PATH`, configured `path`, or auto-discovers `./wp-content/` |
-| `--docker <name>` | Optional: read from a Docker container (falls back to `WPLOG_DOCKER` or `docker` in config) |
+| `--docker <name>` | Optional: read from Docker container(s); repeatable to interleave multiple containers (falls back to `WPLOG_DOCKER` or `docker` in config) |
 | `-s, --source <name>` | Filter log files by name before reading (`debug`, `fatal-errors`) |
 | `-l, --level <lvl>` | Minimum severity: `debug`, `info`, `notice`, `warning`, `error`, `critical` |
 | `-g, --grep <text>` | Case-insensitive match across message and stack trace |
+| `-v, --exclude <text>` | Exclude entries matching substring (case-insensitive, repeatable) |
 | `--since <win>` | Relative window (`30s`, `5m`, `2h`, `1d`) or RFC3339 timestamp |
 | `-C, --context <n>` | Include `n` entries before and after each match |
 | `-n, --limit <n>` | Keep only the last `n` matching entries |
 | `--dedup` | Collapse repeated entries with `count`, `first_seen`, and `last_seen` |
 | `--compact` | Strip inline `CONTEXT: {...}` JSON |
-| `--app-only` | Collapse `wp-includes/` and `wp-admin/` stack frames |
-| `--max-bytes <n>` | Cap output size by dropping the oldest entries first |
+| `--app-only` | Collapse `wp-includes/`, `wp-admin/`, and WP-CLI stack frames |
+| `--max-entry-bytes <n>` | Cap each individual entry's message and body in bytes |
+| `--max-bytes <n>` | Cap total output size by dropping the oldest entries first |
 | `--json` | Emit `{"summary":{...},"entries":[...]}` |
 | `-f, --follow` | Stream new entries (NDJSON when combined with `--json`) |
+
+## Extra log paths
+
+To include plugin-specific log files (for example `logstash.log`), add `extra_paths` in `.wplog.json` or `~/.config/wplog/config.json`:
+
+```json
+{
+  "docker": "wordpress",
+  "extra_paths": ["wp-content/plugins/*/plugin.log"]
+}
+```
 
 ## Exit codes and streams
 
@@ -254,4 +332,6 @@ Use `wplog` instead of `tail`, `grep`, or `docker exec cat` when reading WordPre
 - `stdout` contains only data; `stderr` carries headers and next-step hints.
 - Run `wplog guide` for a short inline reference.
 """
+    doc.push("\n")
+    doc
 }
